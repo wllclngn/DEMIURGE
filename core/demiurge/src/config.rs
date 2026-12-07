@@ -2,8 +2,13 @@ use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone)]
 pub struct Paths {
     pub config_file: PathBuf,
+    /// Read in order while `config_file` does not exist: The system's
+    /// config, `demiurge/config.toml` under each of `$XDG_CONFIG_DIRS`
+    /// (`/etc/xdg` when unset), where DEMIURGE's package puts its default.
+    pub system_files: Vec<PathBuf>,
 }
 
 impl Paths {
@@ -14,13 +19,19 @@ impl Paths {
         // written, as greetd's greeter user has, still reads the defaults.
         let _ = fs::create_dir_all(&config_dir);
 
+        let dirs = std::env::var_os("XDG_CONFIG_DIRS").filter(|d| !d.is_empty()).unwrap_or_else(|| "/etc/xdg".into());
         Ok(Self {
             config_file: config_dir.join("config.toml"),
+            system_files: std::env::split_paths(&dirs)
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join("demiurge").join("config.toml"))
+                .collect(),
         })
     }
 
+    /// That config alone, as `-c` names it.
     pub fn with_config(path: PathBuf) -> Self {
-        Self { config_file: path }
+        Self { config_file: path, system_files: Vec::new() }
     }
 }
 
@@ -42,6 +53,15 @@ pub struct Config {
     pub displays: Vec<Display>,
     #[serde(default, rename = "keybind")]
     pub keybinds: Vec<Keybind>,
+    #[serde(default)]
+    pub session: Session,
+    // Read by GNOSIS, the file manager.
+    #[serde(default)]
+    pub gnosis: Gnosis,
+    // Tux's menu as the config lists it; `system_menu_rows` is the menu
+    // shown, the shipped one where the config lists none.
+    #[serde(default)]
+    pub system_menu: Vec<MenuRow>,
     // Used by the GORDIAN KNOT binary, not DEMIURGE itself. Dead-code
     // analysis runs per-binary and flags it here.
     #[allow(dead_code)]
@@ -57,26 +77,23 @@ pub struct Config {
 //       GORDIAN KNOT lock/login accent, MEDUSA's selection border)
 //       read `accent` directly. Change one value, the whole desktop
 //       moves together.
-//   (b) projected -- `demiurge --setup` writes gtk_theme + icon_theme
-//       into the GTK config files so external GTK / Qt apps match.
-//       (cursor theme + font still live in [cursor] / [font] and are
-//       projected by the same pass; folding them under [appearance]
-//       is a later consolidation.)
-//
-// The XSETTINGS live-update path (re-theme running apps without a
-// restart, dropping the xsettingsd dependency) is a follow-on.
+//   (b) handed on -- gtk_theme + icon_theme reach the applications as
+//       settings they read: X11 ones through XSETTINGS, GTK ones on
+//       Wayland through GSettings, each written again as a saved config
+//       is applied. (The cursor theme and the font live in [cursor] and
+//       [font] and go the same way.)
 #[derive(Debug, Deserialize)]
 pub struct Appearance {
     // The shared highlight colour, "#RRGGBB". Bar focused tag, lock /
     // login accent, MEDUSA selection border all default to this.
     #[serde(default = "default_appearance_accent")]
     pub accent: String,
-    // GTK widget theme name, projected to ~/.gtkrc-2.0 +
-    // gtk-{3,4}.0/settings.ini for external apps. DEMIURGE's own
+    // GTK widget theme name, handed to external apps. DEMIURGE's own
     // surfaces never need it -- they draw native.
     #[serde(default)]
     pub gtk_theme: String,
-    // Icon theme name, projected the same way.
+    // Icon theme name, projected the same way, and the theme GNOSIS draws
+    // its own icons from.
     #[serde(default)]
     pub icon_theme: String,
 }
@@ -98,10 +115,8 @@ impl Default for Appearance {
 //
 // Dynamic Super Resolution (DSR) -- the per-output dsr_multiplier --
 // renders the framebuffer at a higher resolution than the panel and
-// downscales for scanout. On X11, applied via RandR's CRTC transform
-// matrix (driver-side scaler). On Wayland, applied via a render-
-// target multiplier in demiurge-wl with a downscale pass before
-// scanout. Same TOML reaches both implementations.
+// downscales for scanout, through a render-target multiplier in
+// demiurge with a downscale pass before scanout.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Display {
     pub r#match: String,
@@ -113,6 +128,21 @@ pub struct Display {
     pub dpi: u32,
     #[serde(default = "default_dsr_filter")]
     pub filter: String,
+}
+
+impl Display {
+    /// The downscale picks one rendered pixel for each of the panel's
+    /// (`filter = "nearest"`), where any other filter blends them.
+    pub fn nearest(&self) -> bool {
+        self.filter == "nearest"
+    }
+}
+
+/// The [[display]] entry for the output named `name`: The first whose
+/// `match` the name holds, whatever the case of either.
+pub fn display_for<'a>(displays: &'a [Display], name: &str) -> Option<&'a Display> {
+    let name = name.to_lowercase();
+    displays.iter().find(|d| name.contains(&d.r#match.to_lowercase()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,6 +201,21 @@ pub struct Bar {
     pub tag_empty_fg: String,
     #[serde(default = "default_notification_fg")]
     pub notification_fg: String,
+    // What leads demiurge's bar, before the tags, and opens the system
+    // menu: "tux", "none", or the path of a PNG to draw there.
+    #[serde(default = "default_logo")]
+    pub logo: String,
+    // The day the calendar under the clock starts its weeks on: "sunday" or
+    // "monday".
+    #[serde(default = "default_week_starts")]
+    pub week_starts: String,
+}
+
+impl Bar {
+    /// Whether the calendar's weeks start on Monday.
+    pub fn monday_first(&self) -> bool {
+        self.week_starts.eq_ignore_ascii_case("monday")
+    }
 }
 
 impl Default for Bar {
@@ -186,6 +231,8 @@ impl Default for Bar {
             tag_occupied_fg: default_tag_occupied_fg(),
             tag_empty_fg: default_tag_empty_fg(),
             notification_fg: default_notification_fg(),
+            logo: default_logo(),
+            week_starts: default_week_starts(),
         }
     }
 }
@@ -201,8 +248,10 @@ pub struct Startup {
 #[derive(Debug, Clone, Deserialize)]
 pub struct TaggedSpawn {
     pub cmd: String,
-    // Read only to move it into a cherrypie rule (x11 migrate.rs); which
-    // tag a window lands on is cherrypie's to answer.
+    // Where the first window of the entry's class lands, once a session;
+    // the class's later windows open on the tag in view. A cherrypie rule's
+    // `workspace` holds for every window of a class instead, and comes
+    // first where both name a tag.
     #[serde(default)]
     pub tag: Option<String>,
     #[serde(default)]
@@ -236,13 +285,11 @@ pub struct GordianKnot {
     pub accent: String,
     #[serde(default = "default_gk_font")]
     pub font: String,
-    #[serde(default = "default_gk_idle_timeout")]
-    pub idle_timeout_seconds: u64,
     #[serde(default = "default_gk_prompt")]
     pub prompt: String,
     // --login only: what greetd is asked to exec on a successful auth,
-    // and the environment it starts with. Unset, each stack's greeter
-    // starts its own stack's session (gordian_knot_core::login).
+    // and the environment it starts with. Unset, the greeter starts
+    // DEMIURGE's own session (gordian_knot_core::login).
     #[serde(default)]
     pub session_cmd: Option<Vec<String>>,
     #[serde(default)]
@@ -256,7 +303,6 @@ impl Default for GordianKnot {
             fg: default_gk_fg(),
             accent: default_gk_accent(),
             font: default_gk_font(),
-            idle_timeout_seconds: default_gk_idle_timeout(),
             prompt: default_gk_prompt(),
             session_cmd: None,
             session_env: None,
@@ -293,42 +339,36 @@ impl Default for Cursor {
     }
 }
 
-// Settings DEMIURGE owns directly (replaces external xset / setxkbmap
-// dependencies in startup.commands). Each field maps 1:1 to an X11
-// protocol call applied at Wm::init and re-applied on the events
-// that would otherwise clobber it (MappingNotify for keyboard,
-// reload_config for everything else).
+// Input settings DEMIURGE owns directly. demiurge gives them to its
+// seat's keyboard and to its own idle clock, at the start and as a saved
+// config is applied.
 #[derive(Debug, Default, Deserialize)]
 pub struct Input {
     #[serde(default)]
     pub keyboard: InputKeyboard,
     #[serde(default)]
-    pub idle: Idle,
+    pub pointer: InputPointer,
     #[serde(default)]
-    pub bell: Bell,
+    pub idle: Idle,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct InputKeyboard {
-    // Milliseconds to wait before auto-repeat starts. xset r rate's
-    // first arg. 0 disables (the X server uses its compiled default).
+    // Milliseconds to wait before auto-repeat starts. 0 leaves the
+    // default, 200 ms.
     #[serde(default)]
     pub repeat_delay: u32,
-    // Auto-repeat rate in repeats per second. xset r rate's second
-    // arg. 0 disables.
+    // Auto-repeat rate in repeats per second. 0 leaves the default, 25.
     #[serde(default)]
     pub repeat_rate: u32,
     // XKB Rules-Model-Layout-Variant-Options. Empty string / empty
-    // vec = "leave server default in place" (DEMIURGE doesn't own
-    // the layout). When non-empty, applied via XKB
-    // GetKeyboardByName at Wm::init and reload_config -- the server
-    // compiles internally; no shellout to setxkbmap or xkbcomp.
+    // vec = the default left in place. demiurge compiles the keymap
+    // with xkbcommon, and keeps the keymap it has where that fails.
     //
     // layout: ISO 639 code or compound ("us", "us,de", "fr").
     // variant: optional sub-layout ("dvorak", "colemak").
     // options: ["caps:escape", "ctrl:nocaps", "compose:menu"]. List
-    // is pass-through; typos surface as the X server falling back
-    // to the previous keymap (visible at next keystroke).
+    // is pass-through.
     #[serde(default)]
     pub layout: String,
     #[serde(default)]
@@ -349,20 +389,45 @@ impl Default for InputKeyboard {
     }
 }
 
+// [input.pointer]: What demiurge asks of each pointing device as
+// libinput reports it, and again as a saved config is applied, where the
+// device has the setting: A mouse has no tap, and a tablet no
+// acceleration. A key left out leaves the device's own default.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+pub struct InputPointer {
+    // A tap on a touchpad is a click.
+    #[serde(default)]
+    pub tap: Option<bool>,
+    // The content follows the fingers or the wheel, where it otherwise
+    // moves against them.
+    #[serde(default)]
+    pub natural_scroll: Option<bool>,
+    // The left and right buttons change places.
+    #[serde(default)]
+    pub left_handed: Option<bool>,
+    // "flat": The pointer moves as the device does, by one factor.
+    // "adaptive": It moves further the faster the device does.
+    #[serde(default)]
+    pub accel_profile: Option<String>,
+    // -1.0 to 1.0, slowest to fastest; 0.0 is libinput's own.
+    #[serde(default)]
+    pub accel_speed: Option<f64>,
+}
+
 // Idle / power-save / lock thresholds. Single source of truth for the
-// "when does the session go dark" timeline -- DEMIURGE applies DPMS
-// timeouts to the X server, the X screensaver timeout, and GORDIAN
-// KNOT's daemon reads lock_seconds from here too.
+// "when does the session go dark" timeline. demiurge keeps the idle
+// clock itself: It starts [session]'s locker at lock_seconds, blanks at
+// screensaver_seconds and powers the monitors off at the first of the
+// three dpms values, 0 for never.
 //
-// All values in seconds. 0 means "leave the server default in place"
-// (DEMIURGE doesn't own that timer). Tier ordering during a session:
+// All values in seconds. Tier ordering during a session:
 //   screensaver_seconds <= dpms_standby_seconds <=
 //   dpms_suspend_seconds <= dpms_off_seconds, then
 //   lock_seconds independently triggers GORDIAN KNOT.
 //
-// We don't enforce ordering -- the X server will accept any values,
-// and a user can set lock < dpms or vice versa depending on their
-// preference (lock-before-blank vs. blank-before-lock).
+// We don't enforce ordering -- any values are accepted, and a
+// user can set lock < dpms or vice versa depending on their preference
+// (lock-before-blank vs. blank-before-lock).
 #[derive(Debug, Deserialize)]
 pub struct Idle {
     #[serde(default)]
@@ -389,39 +454,6 @@ impl Default for Idle {
     }
 }
 
-// X11 audible bell. xset b's surface. enabled = false silences the
-// terminal BEL on most setups; the alternative is each app that emits
-// BEL handling it themselves, which most don't.
-#[derive(Debug, Deserialize)]
-pub struct Bell {
-    // None = leave server default in place. Some(true) = on,
-    // Some(false) = silence. We use Option rather than a bool with
-    // a default because "the user explicitly didn't configure this"
-    // is meaningfully different from "the user wants the default".
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    // Volume 0-100; X server clamps. None = don't touch.
-    #[serde(default)]
-    pub volume: Option<u8>,
-    // Pitch in Hz. None = don't touch.
-    #[serde(default)]
-    pub pitch_hz: Option<u16>,
-    // Duration in milliseconds. None = don't touch.
-    #[serde(default)]
-    pub duration_ms: Option<u16>,
-}
-
-impl Default for Bell {
-    fn default() -> Self {
-        Self {
-            enabled: None,
-            volume: None,
-            pitch_hz: None,
-            duration_ms: None,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct Font {
     #[serde(default = "default_font_family")]
@@ -444,6 +476,139 @@ pub struct Keybind {
     pub action: String,
     #[serde(default)]
     pub args: Option<String>,
+}
+
+/// The columns GNOSIS's list can have beside Name, as `[gnosis] columns`
+/// names them.
+pub const GNOSIS_COLUMNS: [&str; 3] = ["date", "type", "size"];
+
+// [gnosis]: The file manager as it opens, what it opens a file with, and
+// the shape of its window.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Gnosis {
+    // Dotfiles listed from the start; Ctrl+H shows and hides them.
+    #[serde(default)]
+    pub show_hidden: bool,
+    // What opens a file: A command line the file's path is added to.
+    #[serde(default = "default_opener")]
+    pub opener: String,
+    // The places down the left of GNOSIS's window.
+    #[serde(default = "default_gnosis_places")]
+    pub places: bool,
+    // The columns that window's list has beside Name, in the order they
+    // are given: Of `date`, `type` and `size`. Without `date` and `size`
+    // no size or date is read off the disk.
+    #[serde(default = "default_gnosis_columns")]
+    pub columns: Vec<String>,
+}
+
+impl Default for Gnosis {
+    fn default() -> Self {
+        Self { show_hidden: false, opener: default_opener(), places: default_gnosis_places(), columns: default_gnosis_columns() }
+    }
+}
+
+// [session]: The programs the session itself runs, each a command line as
+// a keybind's `spawn` takes one. demiurge reads them.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Session {
+    // The locker: What the lock action, the idle lock and the system menu
+    // start, on the one connection offered the session lock.
+    #[serde(default = "default_locker")]
+    pub locker: String,
+    // What puts the machine to sleep, restarts it and shuts it down.
+    #[serde(default = "default_sleep")]
+    pub sleep: String,
+    #[serde(default = "default_restart")]
+    pub restart: String,
+    #[serde(default = "default_shut_down")]
+    pub shut_down: String,
+    // The terminal and the editor the `settings` action opens the config
+    // in. Empty: $TERMINAL, else kitty; and $VISUAL or $EDITOR, else the
+    // first of nvim, vim, nano and vi found.
+    #[serde(default)]
+    pub terminal: String,
+    #[serde(default)]
+    pub editor: String,
+    // The directory the `screenshot` action writes into, made if it is not
+    // there; a leading `~/` is the user's home.
+    #[serde(default = "default_screenshots")]
+    pub screenshots: String,
+}
+
+impl Session {
+    /// The directory screenshots go to, its `~/` resolved.
+    pub fn screenshot_dir(&self) -> PathBuf {
+        home_path(&self.screenshots)
+    }
+}
+
+/// `path` with a leading `~/` as the user's home.
+pub fn home_path(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            locker: default_locker(),
+            sleep: default_sleep(),
+            restart: default_restart(),
+            shut_down: default_shut_down(),
+            terminal: String::new(),
+            editor: String::new(),
+            screenshots: default_screenshots(),
+        }
+    }
+}
+
+// A row of the system menu ([[system_menu]]), the one under Tux: A label
+// and what it does, any action a key can be bound to, with its args.
+// `confirm` asks before it runs; `separator` is a line between groups and
+// has neither label nor action.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct MenuRow {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub args: Option<String>,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub separator: bool,
+}
+
+/// The system menu DEMIURGE ships: What macOS keeps under its apple.
+pub fn default_system_menu() -> Vec<MenuRow> {
+    let row = |label: &str, action: &str, confirm: bool| MenuRow { label: label.into(), action: action.into(), confirm, ..Default::default() };
+    let line = || MenuRow { separator: true, ..Default::default() };
+    vec![
+        row("About DEMIURGE", "about", false),
+        line(),
+        row("Settings…", "settings", false),
+        line(),
+        row("Force Quit", "force_quit", false),
+        line(),
+        row("Sleep", "sleep", false),
+        row("Restart…", "restart", true),
+        row("Shut Down…", "shut_down", true),
+        line(),
+        row("Lock Screen", "lock", false),
+        row("Log Out…", "quit", true),
+    ]
+}
+
+impl Config {
+    /// The system menu's rows: The config's, or the shipped menu where it
+    /// lists none.
+    pub fn system_menu_rows(&self) -> Vec<MenuRow> {
+        if self.system_menu.is_empty() { default_system_menu() } else { self.system_menu.clone() }
+    }
 }
 
 // Defaults
@@ -489,6 +654,36 @@ fn default_tag_empty_fg() -> String {
 fn default_notification_fg() -> String {
     "#e5a93d".into()
 }
+fn default_logo() -> String {
+    "tux".into()
+}
+fn default_gnosis_places() -> bool {
+    true
+}
+fn default_gnosis_columns() -> Vec<String> {
+    GNOSIS_COLUMNS.map(String::from).to_vec()
+}
+fn default_opener() -> String {
+    "xdg-open".into()
+}
+fn default_locker() -> String {
+    "gordian_knot".into()
+}
+fn default_week_starts() -> String {
+    "sunday".into()
+}
+fn default_screenshots() -> String {
+    "~/Pictures".into()
+}
+fn default_sleep() -> String {
+    "systemctl suspend".into()
+}
+fn default_restart() -> String {
+    "systemctl reboot".into()
+}
+fn default_shut_down() -> String {
+    "systemctl poweroff".into()
+}
 fn default_cursor_theme() -> String {
     "default".into()
 }
@@ -502,7 +697,7 @@ fn default_dsr_multiplier() -> f64 {
     1.0
 }
 fn default_dsr_filter() -> String {
-    "bilinear".into()
+    "lanczos".into()
 }
 fn default_font_family() -> String {
     "Noto Sans 9".into()
@@ -528,24 +723,23 @@ fn default_appearance_accent() -> String {
 fn default_gk_font() -> String {
     "monospace 12".into()
 }
-fn default_gk_idle_timeout() -> u64 {
-    600
-}
 fn default_gk_prompt() -> String {
     "PASSWORD".into()
 }
 
 pub fn load(paths: &Paths) -> Result<Config, String> {
-    let content = match fs::read_to_string(&paths.config_file) {
-        Ok(c) => c,
+    let (file, content) = match fs::read_to_string(&paths.config_file) {
+        Ok(c) => (&paths.config_file, c),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Config::default());
+            match paths.system_files.iter().find_map(|f| fs::read_to_string(f).ok().map(|c| (f, c))) {
+                Some(found) => found,
+                None => return Ok(Config::default()),
+            }
         }
         Err(e) => return Err(format!("{}: {}", paths.config_file.display(), e)),
     };
 
-    let config: Config =
-        toml::from_str(&content).map_err(|e| format!("{}: {}", paths.config_file.display(), e))?;
+    let config: Config = toml::from_str(&content).map_err(|e| format!("{}: {}", file.display(), e))?;
 
     if config.general.tags.is_empty() {
         return Err("general.tags must not be empty".into());
@@ -585,6 +779,55 @@ pub fn load(paths: &Paths) -> Result<Config, String> {
         validate_action(&kb.action, i)?;
     }
 
+    for (i, row) in config.system_menu.iter().enumerate() {
+        if row.separator {
+            if !row.label.is_empty() || !row.action.is_empty() {
+                return Err(format!("system_menu[{}]: a separator takes no label or action", i));
+            }
+            continue;
+        }
+        if row.label.trim().is_empty() {
+            return Err(format!("system_menu[{}]: label must not be empty", i));
+        }
+        validate_action(&row.action, i).map_err(|e| e.replacen("keybind", "system_menu", 1))?;
+    }
+
+    for (name, command) in [
+        ("locker", &config.session.locker),
+        ("sleep", &config.session.sleep),
+        ("restart", &config.session.restart),
+        ("shut_down", &config.session.shut_down),
+    ] {
+        if command.trim().is_empty() {
+            return Err(format!("session.{}: command must not be empty", name));
+        }
+    }
+    if config.gnosis.opener.trim().is_empty() {
+        return Err("gnosis.opener: command must not be empty".into());
+    }
+    for (n, column) in config.gnosis.columns.iter().enumerate() {
+        if !GNOSIS_COLUMNS.contains(&column.as_str()) {
+            return Err(format!("gnosis.columns: no column '{}' (date, type, size)", column));
+        }
+        if config.gnosis.columns[..n].contains(column) {
+            return Err(format!("gnosis.columns: '{}' is given twice", column));
+        }
+    }
+    if config.session.screenshots.trim().is_empty() {
+        return Err("session.screenshots: a directory must be named".into());
+    }
+    match config.bar.week_starts.to_ascii_lowercase().as_str() {
+        "sunday" | "monday" => {}
+        other => return Err(format!("bar.week_starts: '{}' is neither sunday nor monday", other)),
+    }
+    match config.input.pointer.accel_profile.as_deref() {
+        None | Some("flat" | "adaptive") => {}
+        Some(other) => return Err(format!("input.pointer.accel_profile: '{}' is neither flat nor adaptive", other)),
+    }
+    if let Some(speed) = config.input.pointer.accel_speed.filter(|speed| !(-1.0..=1.0).contains(speed)) {
+        return Err(format!("input.pointer.accel_speed must be between -1.0 and 1.0, got {}", speed));
+    }
+
     Ok(config)
 }
 
@@ -595,7 +838,8 @@ fn validate_action(action: &str, idx: usize) -> Result<(), String> {
         | "view_prev_tag" | "view_next_tag" | "move_to_tag" | "toggle_above"
         | "toggle_fullscreen" | "zoom_in" | "zoom_out" | "minimize" | "toggle_layout"
         | "run_prompt" | "screenshot"
-        | "lock" | "volume_up" | "volume_down" | "volume_mute" | "volume_mic_mute"
+        | "lock" | "system_menu" | "about" | "settings" | "force_quit" | "sleep" | "restart" | "shut_down"
+        | "volume_up" | "volume_down" | "volume_mute" | "volume_mic_mute"
         | "brightness_up" | "brightness_down" | "media_play_pause" | "media_next"
         | "media_prev" => Ok(()),
         _ => Err(format!("keybind[{}]: unknown action '{}'", idx, action)),

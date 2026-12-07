@@ -1,10 +1,9 @@
-// The graphical session in the user's systemd manager. The session's display
-// server hands the manager its displays, then starts its stack's target,
-// demiurge-x11.target or demiurge-wayland.target, which binds
-// graphical-session.target: The services it wants (that stack's ABRAXAS and
-// cherrypie instances) start then, with the displays in their environment,
-// and stop as the session ends. Both stacks begin it from their own binary,
-// so a session under startx has it as one under a display manager does.
+// The graphical session in the user's systemd manager. The compositor hands
+// the manager its displays, then starts demiurge.target, which
+// binds graphical-session.target: The services it wants (ABRAXAS and
+// cherrypie) start then, with the displays in their environment, and stop
+// as the session ends. The compositor begins it from its own binary, so a
+// session started by hand on a VT has it as one the greeter starts does.
 //
 // The manager asked is the one behind this process's XDG_RUNTIME_DIR, where
 // its clients find the display. A compositor a test runs in a runtime
@@ -14,8 +13,7 @@
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 
-pub const X11_TARGET: &str = "demiurge-x11.target";
-pub const WAYLAND_TARGET: &str = "demiurge-wayland.target";
+pub const TARGET: &str = "demiurge.target";
 
 /// A session begun in the user manager; ended by `end`, or when dropped.
 pub struct Session {

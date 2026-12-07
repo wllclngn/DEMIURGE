@@ -15,8 +15,7 @@ const FILE_HEADER: &str = "\
 # cherrypie rules. A window class with no rule gets one appended here with
 # default actions the first time it maps; edit the values to taste.
 #   matchers (regex): class, title, role, process; type (exact)
-#   actions: position, size, monitor, workspace, maximize, fullscreen, pin,
-#            minimize, shade, above, below, decorate, focus, opacity
+#   actions: position, size, monitor, workspace, fullscreen, above, focus
 #   remember = true: where you leave a window is saved into its rule
 #            (learned rules remember unless set to false)
 ";
@@ -39,17 +38,6 @@ pub fn rule_text(class: &str, date: &str) -> String {
         date,
         toml_string(&format!("^{}$", regex::escape(class))),
         DEFAULT_ACTIONS
-    )
-}
-
-// The rule text for a tag DEMIURGE's [[startup.spawn]] used to assign: The
-// class's anchored matcher and its tag by name.
-pub fn tag_rule_text(class: &str, tag: &str, date: &str) -> String {
-    format!(
-        "\n# Moved {} from DEMIURGE's [[startup.spawn]]; the tag lives here now.\n[[rule]]\nclass = {}\nworkspace = {}\n",
-        date,
-        toml_string(&format!("^{}$", regex::escape(class))),
-        toml::Value::String(tag.to_string()),
     )
 }
 

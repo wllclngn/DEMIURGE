@@ -5,27 +5,57 @@
 // craftsman) and abraxas (the gnostic deity) so the suite's naming
 // coheres.
 //
-// What both stacks' binaries share: The browser (the listing, the filter,
-// the picker, the sidebar, what each key does and the drawing), the file
-// model, thumbnails, drives and the command line. The X11 binary
-// (x11/gnosis) shows it in an X window, the Wayland binary (wayland/gnosis)
-// in an xdg toplevel, both drawn with Cairo + Pango, the same torrentius
-// vocabulary as the bar / lock / MEDUSA; no GTK, no Qt. Keyboard-first (the user is often
-// mouseless): arrows / hjkl to move, Enter to descend, Backspace up,
-// xdg-open to launch. Mouse works when present but is never assumed.
-//
-// Near-zero compute: redraw only on a state change (navigation,
-// selection move, filter input, resize). Idle = zero work.
+// Concurrent, atomic and event driven: A back that takes requests and
+// publishes whole snapshots, and over it a view that turns each key and
+// press into a request and draws from the snapshot it holds. The binary,
+// crates/gnosis/, shows it in an xdg toplevel, drawn with Cairo +
+// Pango, the same torrentius vocabulary as the bar / lock / MEDUSA; no
+// GTK, no Qt. Explorer's keys, and the mouse throughout. Nothing polls:
+// Idle is zero work.
 //
 // Module layout:
-//   browser -- the window's contents and behavior, either stack's
-//   cli     -- the command line
-//   fs      -- directory reading + the Entry model + sort order
-//   thumbs  -- freedesktop image thumbnails, made on a worker thread
-//   drives  -- udisks2 drives for the sidebar, mounted off the UI thread
+//   back        -- the one owner of what a window shows: Requests in,
+//                  snapshots out, on a thread that never waits on a disk
+//   listing     -- a folder's entries, their order, the filter and the
+//                  selection
+//   scan        -- a folder read from the disk, names first
+//   keys        -- the keys names are searched and ordered by
+//   latin       -- the Latin letters and the marks they carry, as Unicode's
+//                  root collation orders them
+//   places      -- the folders a sidebar lists
+//   drives      -- udisks2 drives for the sidebar, mounted off the window's
+//                  thread
+//   mime        -- what a file is by its name, off the shared MIME database
+//   icons       -- the icon theme's icons, found as its specification has it
+//                  and drawn on a thread of their own
+//   svg         -- an SVG drawn by the system's librsvg
+//   thumbs      -- freedesktop image thumbnails, and the pictures of them
+//                  the view draws
+//   ops         -- copies, moves, the trash and deletion, each landing whole
+//                  or not at all
+//   fs          -- the trash, renames, new folders and file URIs
+//   clip        -- files on the system's clipboard, offered and read
+//   sublimation -- the sort and search core's C interface
+//   view        -- the window's contents, drawn from a snapshot, and the
+//                  request each key and press is
+//   wake        -- a descriptor a thread rings for the one waiting on it
+//   cli         -- the command line
 
-pub mod browser;
+pub mod back;
 pub mod cli;
+pub mod clip;
 pub mod drives;
 pub mod fs;
+pub mod icons;
+pub mod keys;
+pub mod listing;
+pub mod mime;
+pub mod ops;
+pub mod places;
+pub mod scan;
+pub mod sublimation;
+pub mod svg;
 pub mod thumbs;
+pub mod view;
+mod latin;
+mod wake;

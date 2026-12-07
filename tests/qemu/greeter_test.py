@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """
-The greeter in the QEMU guest, each stack's in turn: greetd starts cage and
-that stack's gordian_knot --login on vt1, from the greetd config its
-installer writes; a wrong password shows greetd's error and asks again; the
-right one starts that stack's session as the user who logged in,
-demiurge-wl-tty for the Wayland stack and startx with demiurge for the X11
-one.
+The greeter in the QEMU guest: greetd starts cage and gordian_knot --login
+on vt1, from the greetd config the installer writes; a wrong password shows
+greetd's error and asks again; the right one starts demiurge as the
+user who logged in.
 
     tests/qemu/greeter_test.py          (after tests/qemu/guest.py provision)
 """
@@ -20,9 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guest  # noqa: E402
 from guest import BUILD_DIR, CACHE, REPO, TEST_PASSWORD, TEST_USER, Guest, log  # noqa: E402
 
-PREFIX = "/usr/local/lib/demiurge"
-# Each stack's session, as its greeter starts it: The process to look for.
-SESSIONS = {"wayland": "demiurge-wl-tty", "x11": "demiurge"}
+BIN = "/usr/local/lib/demiurge/bin"
+# The session, as the greeter starts it: The process to look for.
+SESSION = "demiurge"
 SHOT = CACHE / "greeter.ppm"
 BG = (0x12, 0x12, 0x12)
 KEYS = {"-": "minus", " ": "spc"}
@@ -37,18 +35,15 @@ def wait_for(pred, timeout: float, step: float = 0.5) -> bool:
     return pred()
 
 
-# Each stack's greeter and window manager: (built, installed) pairs.
+# The greeter and the compositor: (built, installed) pairs.
 def build() -> list[tuple[Path, str]]:
     env = dict(os.environ, CARGO_TARGET_DIR=str(BUILD_DIR))
-    subprocess.run(["cargo", "build", "--release", "-p", "gordian_knot-wl", "-p", "demiurge-wl",
-                    "-p", "gordian_knot-x11", "-p", "demiurge-x11", "--bin", "gordian_knot-wl",
-                    "--bin", "demiurge-wl-tty", "--bin", "gordian_knot", "--bin", "demiurge"],
+    subprocess.run(["cargo", "build", "--release", "-p", "gordian_knot", "-p", "demiurge",
+                    "--bin", "gordian_knot", "--bin", "demiurge"],
                    cwd=REPO, env=env, check=True)
     release = BUILD_DIR / "release"
-    return [(release / "gordian_knot-wl", f"{PREFIX}/wayland/bin/gordian_knot"),
-            (release / "demiurge-wl-tty", f"{PREFIX}/wayland/bin/demiurge-wl-tty"),
-            (release / "gordian_knot", f"{PREFIX}/x11/bin/gordian_knot"),
-            (release / "demiurge", f"{PREFIX}/x11/bin/demiurge")]
+    return [(release / "gordian_knot", f"{BIN}/gordian_knot"),
+            (release / "demiurge", f"{BIN}/demiurge")]
 
 
 def typed(g: Guest, text: str, enter: bool = True) -> None:
@@ -73,17 +68,17 @@ def changed_rows(a: bytes, b: bytes, w: int) -> list[int]:
     return [y for y in range(len(a) // row) if a[y * row:(y + 1) * row] != b[y * row:(y + 1) * row]]
 
 
-def test(g: Guest, stack: str) -> str | None:
+def test_the_greeter_logs_in_through_greetd_in_cage(g: Guest) -> str | None:
     def sh(cmd: str) -> subprocess.CompletedProcess:
         return g.ssh(cmd, check=False, capture=True)
 
     def journal() -> str:
         return sh("sudo journalctl -b -u greetd --no-pager -o cat | tail -n 30").stdout
 
-    # greetd's config as the installer writes it, the greeter the stack's own.
+    # greetd's config as the installer writes it.
     config = CACHE / "greetd.toml"
     config.write_text((REPO / "contrib" / "greetd" / "config.toml").read_text()
-                      .replace("/usr/local/bin/gordian_knot", f"{PREFIX}/{stack}/bin/gordian_knot"))
+                      .replace("/usr/local/bin/gordian_knot", f"{BIN}/gordian_knot"))
     g.push(config, "/tmp/greetd.toml")
     g.ssh("sudo install -D -m 0644 /tmp/greetd.toml /etc/greetd/config.toml")
     sh("sudo systemctl restart greetd")
@@ -128,20 +123,17 @@ def test(g: Guest, stack: str) -> str | None:
     time.sleep(2)
     if user_half(g) == required:
         return "the greeter took a key nobody pressed after the wrong password"
-    session = SESSIONS[stack]
-    if sh(f"pgrep -u {TEST_USER} -x {session}").returncode == 0:
+    if sh(f"pgrep -u {TEST_USER} -x {SESSION}").returncode == 0:
         return "a wrong password started the session"
 
-    # The right one starts the stack's session as the user.
+    # The right one starts the session as the user.
     typed(g, TEST_USER)
     time.sleep(0.5)
     typed(g, TEST_PASSWORD)
-    if not wait_for(lambda: sh(f"pgrep -u {TEST_USER} -x {session}").returncode == 0, 30):
-        return f"the right password started no {session} as {TEST_USER}:\n{journal()}"
+    if not wait_for(lambda: sh(f"pgrep -u {TEST_USER} -x {SESSION}").returncode == 0, 30):
+        return f"the right password started no {SESSION} as {TEST_USER}:\n{journal()}"
     if not wait_for(lambda: sh("pgrep -x cage").returncode != 0, 10):
         return "the greeter outlived the login"
-    # Gone again for the next stack's turn.
-    sh(f"sudo systemctl stop greetd; sudo loginctl terminate-user {TEST_USER}; sleep 2")
     return None
 
 
@@ -150,25 +142,20 @@ def main() -> int:
         guest.die("no provisioned image; run: tests/qemu/guest.py provision")
     binaries = build()
     guest.overlay(guest.RUN, guest.PROVISIONED)
-    failures = []
     with Guest(guest.RUN, gpu="virtio", qmp=True) as g:
         for built, installed in binaries:
             g.push(built, f"/tmp/{built.name}")
             mode = "-o root -g root -m 4755" if installed.endswith("gordian_knot") else "-m 0755"
             g.ssh(f"sudo install -D {mode} /tmp/{built.name} {installed}")
-        # The sessions' entry points, as the installers link them.
-        g.ssh(f"sudo ln -sfn {PREFIX}/wayland/bin/demiurge-wl-tty /usr/local/bin/demiurge-wl-tty"
-              f" && sudo ln -sfn {PREFIX}/x11/bin/demiurge /usr/local/bin/demiurge")
-        for stack in ("wayland", "x11"):
-            name = f"test_the_{stack}_greeter_logs_in_through_greetd_in_cage"
-            failure = test(g, stack)
-            if failure:
-                log("ERROR", f"{name}: {failure}")
-                failures.append(name)
-            else:
-                log("INFO", f"{name}: ok")
-    log("INFO" if not failures else "ERROR", f"{2 - len(failures)}/2 passed")
-    return 1 if failures else 0
+        # The session's entry point, as the installer links it.
+        g.ssh(f"sudo ln -sfn {BIN}/demiurge /usr/local/bin/demiurge")
+        name = test_the_greeter_logs_in_through_greetd_in_cage.__name__
+        failure = test_the_greeter_logs_in_through_greetd_in_cage(g)
+    if failure:
+        log("ERROR", f"{name}: {failure}")
+        return 1
+    log("INFO", f"{name}: ok")
+    return 0
 
 
 if __name__ == "__main__":

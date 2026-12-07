@@ -1,205 +1,223 @@
-// GNOSIS filesystem layer: read a directory into a sorted Entry list.
+// GNOSIS filesystem layer: The trash, and what is one system call on a file
+// (a rename that writes over nothing, a new folder, a deletion). Copies and
+// moves are ops.rs's.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
-pub struct Entry {
-    pub name: String,
-    pub path: PathBuf,
-    pub is_dir: bool,
-    // Symlink target resolution: is_dir reflects the target. Kept for
-    // a future "→ link" glyph.
-    pub is_symlink: bool,
+// The home trash: $XDG_DATA_HOME/Trash, by default ~/.local/share/Trash.
+pub fn home_trash() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|data| data.join("Trash"))
 }
 
-// Read `dir` into a sorted entry list: directories first, then files,
-// each group case-insensitively alphabetical. Hidden entries (dotfiles)
-// are included only when `show_hidden`. Unreadable entries are skipped;
-// an unreadable directory yields an empty list (the caller shows the
-// path is empty / denied rather than crashing).
-pub fn read_dir(dir: &Path, show_hidden: bool) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = Vec::new();
-    let rd = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(_) => return entries,
-    };
-    for item in rd.flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
-        if !show_hidden && name.starts_with('.') {
-            continue;
+// Move `path` to the trash of the user `uid`, whose home trash is `home`,
+// per the freedesktop trash spec: The file goes to files/<name>, and
+// info/<name>.trashinfo records where it was and when, so a trash UI can
+// restore it. A file on the home trash's filesystem goes there; one on
+// another goes to that filesystem's own trash at its top directory, where
+// the move is still a rename and nothing is copied.
+pub fn trash_into(path: &Path, home: &Path, uid: u32) -> Result<(), String> {
+    let base = path.file_name().ok_or("path has no file name")?;
+    // Where it was: Its directory made absolute, a link kept as the link.
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+    let was = parent.join(base);
+    let said = |e: std::io::Error| format!("move to trash: {}", e);
+    match put(&was, home, &was) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            let top = top_dir(&parent);
+            let trash = top_trash(&top, uid)?;
+            put(&was, &trash, was.strip_prefix(&top).unwrap_or(&was)).map_err(said)
         }
-        let path = item.path();
-        let is_symlink = item
-            .file_type()
-            .map(|t| t.is_symlink())
-            .unwrap_or(false);
-        // metadata() follows symlinks, so is_dir reflects the target.
-        let is_dir = std::fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
-        entries.push(Entry {
-            name,
-            path,
-            is_dir,
-            is_symlink,
-        });
+        other => other.map_err(said),
     }
-    sort(&mut entries);
-    entries
 }
 
-// Peek the first `n` entries inside `dir` for the W10-style folder
-// preview: returns each peeked entry's is_dir flag (dirs first, like
-// the full sort, so the preview cards lead with subfolders). Cheap --
-// stops after collecting a small sample, no full read of huge dirs.
-// Hidden entries are skipped. Returns the total visible count too so
-// the preview can show "+N more".
-pub fn peek(dir: &Path, n: usize) -> (Vec<bool>, usize) {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(r) => r,
-        Err(_) => return (Vec::new(), 0),
-    };
-    let mut dirs: Vec<bool> = Vec::new();
-    let mut files: Vec<bool> = Vec::new();
-    let mut total = 0usize;
-    for item in rd.flatten() {
-        let name = item.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
+// `path` moved into the trash directory `trash`, recorded as `recorded`.
+// The info file is made first and made new, which takes the name in the
+// trash for this file alone; a name taken is tried again with a number.
+fn put(path: &Path, trash: &Path, recorded: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+    let (files, info) = (trash.join("files"), trash.join("info"));
+    for dir in [&files, &info] {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let base = path.file_name().unwrap_or_default();
+    let mut n = 0;
+    loop {
+        let mut name = base.to_os_string();
+        if n > 0 {
+            name.push(format!(".{n}"));
         }
-        total += 1;
-        let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        // Resolve symlinks cheaply only while we still need samples.
-        if dirs.len() + files.len() < n * 2 {
-            let resolved_dir = if is_dir {
-                true
-            } else {
-                std::fs::metadata(item.path()).map(|m| m.is_dir()).unwrap_or(false)
-            };
-            if resolved_dir {
-                dirs.push(true);
-            } else {
-                files.push(false);
-            }
-        }
-    }
-    let mut sample: Vec<bool> = Vec::with_capacity(n);
-    sample.extend(dirs.into_iter());
-    sample.extend(files.into_iter());
-    sample.truncate(n);
-    (sample, total)
-}
-
-// Directories first, then files; each case-insensitively alphabetical.
-pub fn sort(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-}
-
-// Bookmarks for the picker: Home, Root, then the user's GTK bookmarks
-// (~/.config/gtk-3.0/bookmarks -- one `file:///path [optional label]`
-// per line), so GNOSIS interoperates with every other file manager.
-pub fn bookmarks() -> Vec<(String, PathBuf)> {
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        out.push(("Home".into(), PathBuf::from(home)));
-    }
-    out.push(("Root".into(), PathBuf::from("/")));
-    if let Some(home) = std::env::var_os("HOME") {
-        let path = PathBuf::from(home)
-            .join(".config")
-            .join("gtk-3.0")
-            .join("bookmarks");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            for line in text.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.strip_prefix("file://") {
-                    // Split off an optional display label after a space.
-                    let (uri, label) = match rest.split_once(' ') {
-                        Some((u, l)) => (u, Some(l.to_string())),
-                        None => (rest, None),
-                    };
-                    let p = PathBuf::from(url_decode(uri));
-                    let name = label.unwrap_or_else(|| {
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| uri.to_string())
-                    });
-                    out.push((name, p));
+        n += 1;
+        let mut note = name.clone();
+        note.push(".trashinfo");
+        let note = info.join(note);
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&note) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let body = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", url_encode(recorded.as_os_str().as_bytes()), now_iso8601());
+        match file.write_all(body.as_bytes()).and_then(|_| rename_new(path, &files.join(&name))) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&note);
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(e);
                 }
             }
         }
     }
-    out
 }
 
-// Move `path` to the XDG trash ($XDG_DATA_HOME/Trash, default
-// ~/.local/share/Trash) per the freedesktop trash spec: the file goes
-// to files/<name>, and info/<name>.trashinfo records the original
-// path + deletion date so a trash UI can restore it.
-pub fn trash(path: &Path) -> Result<(), String> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .ok_or("no HOME / XDG_DATA_HOME")?;
-    let trash = data_home.join("Trash");
-    let files = trash.join("files");
-    let info = trash.join("info");
-    std::fs::create_dir_all(&files).map_err(|e| format!("mkdir trash/files: {}", e))?;
-    std::fs::create_dir_all(&info).map_err(|e| format!("mkdir trash/info: {}", e))?;
-
-    let base = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or("path has no file name")?;
-    // Resolve a non-colliding name in the trash.
-    let mut name = base.clone();
-    let mut i = 1;
-    while files.join(&name).exists() || info.join(format!("{}.trashinfo", name)).exists() {
-        name = format!("{}.{}", base, i);
-        i += 1;
+// The top directory of the filesystem `dir` is on: The highest directory
+// above it on the same device.
+fn top_dir(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    let on = device(dir);
+    let mut top = dir.to_path_buf();
+    while let Some(up) = top.parent() {
+        if device(up) != on {
+            break;
+        }
+        top = up.to_path_buf();
     }
+    top
+}
 
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let info_body = format!(
-        "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        url_encode(&abs.to_string_lossy()),
-        now_iso8601(),
-    );
-    std::fs::write(info.join(format!("{}.trashinfo", name)), info_body)
-        .map_err(|e| format!("write trashinfo: {}", e))?;
-    std::fs::rename(path, files.join(&name)).map_err(|e| format!("move to trash: {}", e))?;
+// The user's trash on the filesystem whose top directory is `top`: Theirs
+// under an administrator's `.Trash` where that is a sticky directory and no
+// link, else `.Trash-<uid>`, made if it is not there.
+fn top_trash(top: &Path, uid: u32) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let private = |dir: &Path| std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    let shared = top.join(".Trash");
+    if shared.symlink_metadata().is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0) {
+        let own = shared.join(uid.to_string());
+        if private(&own).is_ok() {
+            return Ok(own);
+        }
+    }
+    let own = top.join(format!(".Trash-{uid}"));
+    private(&own).map_err(|e| format!("no trash on {}: {}", top.display(), e))?;
+    Ok(own)
+}
+
+// `from` renamed to `to`, which must not exist: In one step, so nothing
+// made there meanwhile is written over.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    match rename_with(from, to, libc::RENAME_NOREPLACE) {
+        // A filesystem that takes no flags: Looked at, then renamed.
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            if to.symlink_metadata().is_ok() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+        other => other,
+    }
+}
+
+// `a` and `b` trade places in one step.
+pub fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    rename_with(a, b, libc::RENAME_EXCHANGE)
+}
+
+fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (from, to) = (c(from)?, c(to)?);
+    if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+// `path` removed for good: A directory with all in it, a link as the link.
+pub fn delete(path: &Path) -> Result<(), String> {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    let meta = path.symlink_metadata().map_err(|e| format!("{}: {}", name, e))?;
+    let gone = if meta.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+    gone.map_err(|e| format!("deleting {}: {}", name, e))
+}
+
+// What a file or a folder may be named: Something, and no path.
+fn valid_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("a name is needed".into());
+    }
+    if name.contains('/') || name.contains('\0') {
+        return Err("a name holds no /".into());
+    }
     Ok(())
 }
 
-// Copy `src` (file or directory) into `dst_dir`, keeping its base
-// name. Recursive for directories.
-pub fn copy_into(src: &Path, dst_dir: &Path) -> Result<(), String> {
-    let base = src.file_name().ok_or("src has no file name")?;
-    let dst = dst_dir.join(base);
-    copy_recursive(src, &dst)
+// `path` renamed to `name` in its own directory, never onto what is there:
+// Where it is now.
+pub fn rename(path: &Path, name: &str) -> Result<PathBuf, String> {
+    valid_name(name)?;
+    let to = path.with_file_name(name);
+    if to == path {
+        return Ok(to);
+    }
+    match rename_new(path, &to) {
+        Ok(()) => Ok(to),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!("{} is already here", name)),
+        Err(e) => Err(format!("rename: {}", e)),
+    }
 }
 
-fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("stat {:?}: {}", src, e))?;
-    if meta.is_dir() {
-        std::fs::create_dir_all(dst).map_err(|e| format!("mkdir {:?}: {}", dst, e))?;
-        for item in std::fs::read_dir(src).map_err(|e| format!("read_dir {:?}: {}", src, e))? {
-            let item = item.map_err(|e| format!("dirent: {}", e))?;
-            copy_recursive(&item.path(), &dst.join(item.file_name()))?;
+// A new directory `name` in `dir`: Where it is.
+pub fn new_folder(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    valid_name(name)?;
+    let made = dir.join(name);
+    match std::fs::create_dir(&made) {
+        Ok(()) => Ok(made),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!("{} is already here", name)),
+        Err(e) => Err(format!("new folder: {}", e)),
+    }
+}
+
+// A name in `dir` for a copy of `name`, the first nothing holds: "notes
+// copy.txt", then "notes copy 2.txt". A directory keeps its whole name
+// before " copy", as a name with no extension does.
+pub fn copy_name(dir: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
+    let whole = Path::new(name);
+    let (stem, extension) = match (whole.file_stem(), whole.extension()) {
+        (Some(stem), Some(extension)) if !is_dir => (stem, Some(extension)),
+        _ => (name, None),
+    };
+    let mut n = 1;
+    loop {
+        let mut candidate = stem.to_os_string();
+        candidate.push(if n == 1 { " copy".to_string() } else { format!(" copy {n}") });
+        if let Some(extension) = extension {
+            candidate.push(".");
+            candidate.push(extension);
         }
-        Ok(())
-    } else {
-        std::fs::copy(src, dst).map(|_| ()).map_err(|e| format!("copy: {}", e))
+        let path = dir.join(candidate);
+        if path.symlink_metadata().is_err() {
+            return path;
+        }
+        n += 1;
     }
 }
 
 // Minimal percent-encoding for trashinfo Path= (RFC 3986 unreserved +
 // '/' kept literal, everything else encoded).
-pub fn url_encode(s: &str) -> String {
+pub fn url_encode(s: impl AsRef<[u8]>) -> String {
+    let s = s.as_ref();
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
+    for &b in s {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
             out.push(b as char);
         } else {

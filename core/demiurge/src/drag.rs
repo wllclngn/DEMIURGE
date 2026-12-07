@@ -1,5 +1,5 @@
-// Window geometry under a drag, shared by both stacks: Which edges a resize
-// moves and where they end up.
+// Window geometry under a drag: Which edges a resize moves and where they
+// end up.
 
 const MIN_SIZE: u32 = 50;
 
@@ -14,22 +14,6 @@ pub struct Edges {
 
 impl Edges {
     pub const BOTTOM_RIGHT: Edges = Edges { left: false, top: false, right: true, bottom: true };
-
-    // _NET_WM_MOVERESIZE directions 0-7, clockwise from the top-left corner.
-    pub fn from_moveresize(direction: u32) -> Option<Edges> {
-        let (left, top, right, bottom) = match direction {
-            0 => (true, true, false, false),
-            1 => (false, true, false, false),
-            2 => (false, true, true, false),
-            3 => (false, false, true, false),
-            4 => (false, false, true, true),
-            5 => (false, false, false, true),
-            6 => (true, false, false, true),
-            7 => (true, false, false, false),
-            _ => return None,
-        };
-        Some(Edges { left, top, right, bottom })
-    }
 }
 
 // Geometry after dragging `edges` by (dx, dy) from `orig`. Each dimension

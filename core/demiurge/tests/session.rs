@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use demiurge_core::session::{Session, X11_TARGET as TARGET};
+use demiurge_core::session::{Session, TARGET};
 
 struct Stub {
     dir: PathBuf,
@@ -29,11 +29,19 @@ impl Stub {
                  sys.exit(5)\n",
             log = log.to_str().expect("utf-8 path"),
         );
-        let path = dir.join("systemctl");
-        std::fs::write(&path, program).expect("write the stand-in");
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&path, permissions).expect("chmod");
+        // Its text is written beside it and install puts it in place: Written
+        // here, it would be open for writing in this process, and a child
+        // another test forked meanwhile would hold it open until its own
+        // exec, so that running it failed with ETXTBSY.
+        let text = dir.join("systemctl.py");
+        std::fs::write(&text, program).expect("write the stand-in");
+        let installed = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .arg(&text)
+            .arg(dir.join("systemctl"))
+            .status()
+            .expect("run install");
+        assert!(installed.success(), "put the stand-in in place: install {installed}");
         Stub { dir }
     }
 

@@ -20,7 +20,7 @@ fn parse_single_rule() {
         [[rule]]
         class = "kitty"
         workspace = 1
-        maximize = true
+        fullscreen = true
         "#,
     );
 
@@ -28,7 +28,7 @@ fn parse_single_rule() {
     assert_eq!(cfg.rule.len(), 1);
     assert_eq!(cfg.rule[0].class.as_deref(), Some("kitty"));
     assert_eq!(cfg.rule[0].workspace, Some(cherrypie::api::Tag::Index(1)));
-    assert_eq!(cfg.rule[0].maximize, Some(true));
+    assert_eq!(cfg.rule[0].fullscreen, Some(true));
     assert!(cfg.rule[0].title.is_none());
     assert!(cfg.rule[0].position.is_none());
 }
@@ -49,8 +49,7 @@ fn parse_multiple_rules() {
 
         [[rule]]
         title = ".*GIMP.*"
-        pin = true
-        opacity = 0.95
+        above = true
         "#,
     );
 
@@ -74,7 +73,7 @@ fn parse_process_matcher() {
         [[rule]]
         process = "montauk"
         monitor = "Z"
-        maximize = true
+        fullscreen = true
         "#,
     );
 
@@ -282,11 +281,7 @@ fn parse_all_new_actions() {
         class = "test"
         fullscreen = true
         above = true
-        below = false
-        decorate = false
         focus = true
-        minimize = false
-        shade = true
         "#,
     );
 
@@ -294,11 +289,34 @@ fn parse_all_new_actions() {
     let r = &cfg.rule[0];
     assert_eq!(r.fullscreen, Some(true));
     assert_eq!(r.above, Some(true));
-    assert_eq!(r.below, Some(false));
-    assert_eq!(r.decorate, Some(false));
     assert_eq!(r.focus, Some(true));
-    assert_eq!(r.minimize, Some(false));
-    assert_eq!(r.shade, Some(true));
+}
+
+// Actions that left with the X11 stack, which cherrypie carried out on the
+// X server itself (maximize, pin, minimize, shade, below, decorate and
+// opacity), are passed over where a rule still names them, and the rule's
+// other actions are read.
+#[test]
+fn a_rule_still_naming_actions_that_left_loads() {
+    let (_dir, paths) = temp_config(
+        r#"
+        [[rule]]
+        class = "kitty"
+        maximize = true
+        pin = true
+        minimize = false
+        shade = true
+        below = false
+        decorate = false
+        opacity = 0.95
+        workspace = 2
+        focus = true
+        "#,
+    );
+
+    let cfg = config::load(&paths).expect("a rule naming actions that left loads");
+    assert_eq!(cfg.rule[0].workspace, Some(cherrypie::api::Tag::Index(2)));
+    assert_eq!(cfg.rule[0].focus, Some(true));
 }
 
 // VALIDATION
@@ -309,7 +327,7 @@ fn reject_rule_without_matcher() {
         r#"
         [[rule]]
         workspace = 1
-        maximize = true
+        fullscreen = true
         "#,
     );
 
@@ -373,14 +391,12 @@ fn parse_full_example_config() {
         [[rule]]
         class = "kitty"
         workspace = 1
-        maximize = true
 
         [[rule]]
         class = "kitty"
         title = ".*montauk.*"
         monitor = "Z"
         workspace = 3
-        maximize = true
 
         [[rule]]
         class = "chromium"
@@ -402,7 +418,6 @@ fn parse_full_example_config() {
         [[rule]]
         process = "montauk"
         monitor = "Z"
-        maximize = true
 
         [[rule]]
         type = "dialog"
@@ -417,9 +432,7 @@ fn parse_full_example_config() {
         size = [1920, 1080]
         fullscreen = true
         focus = true
-        decorate = false
         above = true
-        opacity = 0.95
         "#,
     );
 

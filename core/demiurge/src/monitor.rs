@@ -1,11 +1,8 @@
-// Monitor geometry: a name + work-area rect. Server-agnostic shape;
-// queried from RandR on X11 and from wl_output on Wayland. Each
-// implementation populates this struct in its own monitor module
-// alongside protocol-specific subscription / query code.
+// Monitor geometry: a name + work-area rect, filled in by demiurge for
+// each output it lights.
 //
 // The Monitors newtype enforces "at least one element" at the type
-// level. Both implementations rely on this -- arrange() and
-// client_monitor() index .first() infallibly.
+// level; demiurge relies on this, indexing .first() infallibly.
 
 use std::ops::Deref;
 

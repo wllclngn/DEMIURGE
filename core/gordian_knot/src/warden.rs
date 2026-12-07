@@ -113,11 +113,9 @@ unsafe fn watch(pipe: i32, ident: &Ident, exe: &CStr, argv: &[*const libc::c_cha
         }
 
         // Lock again as the user, through the setuid binary, as any lock
-        // starts. The dead holder's readiness fd means nothing now, and the
-        // signals the warden ignored are the new lock's again: An ignored
-        // disposition survives exec, and a renderer deaf to its stop signal
-        // would hang the unlock.
-        libc::unsetenv(c"GK_READY_FD".as_ptr());
+        // starts. The signals the warden ignored are the new lock's again:
+        // An ignored disposition survives exec, and a renderer deaf to its
+        // stop signal would hang the unlock.
         for sig in DEAF_TO {
             libc::signal(sig, libc::SIG_DFL);
         }

@@ -7,9 +7,8 @@
 //   PUT    /windows/{id}/geometry  Moved      -> 204
 //   PUT    /monitors               [Monitor]  -> 204
 //
-// While a client is connected, cherrypie's own X11 actions stand down: The
-// client places every window from the answers, so the two never act on the
-// same window.
+// The client places every window from the answers; cherrypie acts on no
+// window itself.
 
 use std::path::PathBuf;
 

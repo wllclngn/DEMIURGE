@@ -1,0 +1,10 @@
+post_install() {
+  cat <<'EOF'
+DEMIURGE's login screen is greetd running GORDIAN KNOT's greeter in cage:
+  pacman -S --needed greetd cage
+  cp /usr/share/demiurge/greetd.toml /etc/greetd/config.toml
+  systemctl enable greetd.service
+Or start the session from a VT login: demiurge
+The config is /etc/xdg/demiurge/config.toml until ~/.config/demiurge/config.toml exists.
+EOF
+}

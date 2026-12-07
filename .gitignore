@@ -16,8 +16,7 @@ __pycache__/
 .#*
 .DS_Store
 
-# IDE caches at workspace root. Per-subproject IDE noise is
-# handled by core/abraxas/.gitignore and core/cherrypie/.gitignore.
+# IDE caches, at any depth.
 .idea/
 .vscode/
 .cache/

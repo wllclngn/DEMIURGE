@@ -2,7 +2,8 @@
 name = "cherrypie-core"
 version.workspace = true
 edition.workspace = true
-description = "Window matching daemon for Linux: What both stacks' binaries share"
+license.workspace = true
+description = "DEMIURGE's window matching daemon: The daemon, its rules and the window-policy API"
 
 [lib]
 name = "cherrypie"

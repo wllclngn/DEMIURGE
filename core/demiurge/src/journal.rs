@@ -1,11 +1,10 @@
-// Session logging. Under `startx` from a login shell, demiurge's stderr is
-// the virtual console it was started on, which nobody reads once X owns the
-// screen, so every log line is lost; demiurge-wl-tty, started from one, is
-// the same. When stderr is a VT, it is moved onto
-// journald's stream socket (the protocol systemd-cat speaks), and the lines
-// land in `journalctl --user -t demiurge` / `journalctl -t demiurge`. A
-// terminal emulator, the systemd unit (already the journal) and /dev/null
-// are left alone.
+// Session logging. Started from a login shell, demiurge's stderr is
+// the virtual console it was started on, which nobody reads once the
+// compositor owns the screen, so every log line is lost. When stderr is a
+// VT, it is moved onto journald's stream socket (the protocol systemd-cat
+// speaks), and the lines land in `journalctl --user -t demiurge` /
+// `journalctl -t demiurge`. A terminal emulator, the systemd unit (already
+// the journal) and /dev/null are left alone.
 
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};

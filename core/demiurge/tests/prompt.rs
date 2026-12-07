@@ -1,4 +1,4 @@
-// The run prompt both stacks share: PATH's executables, the completion
+// The run prompt: PATH's executables, the completion
 // for what is typed, and the keys that edit, complete, run or close it.
 
 use demiurge_core::prompt::{Key, Prompt, find_completion, scan_path};

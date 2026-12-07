@@ -15,16 +15,9 @@ pub struct CompiledRule {
     pub monitor: Option<MonitorTarget>,
     pub position: Option<PositionTarget>,
     pub size: Option<SizeTarget>,
-    pub maximize: Option<bool>,
     pub fullscreen: Option<bool>,
-    pub pin: Option<bool>,
-    pub minimize: Option<bool>,
-    pub shade: Option<bool>,
     pub above: Option<bool>,
-    pub below: Option<bool>,
-    pub decorate: Option<bool>,
     pub focus: Option<bool>,
-    pub opacity: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,16 +80,9 @@ impl CompiledRule {
             monitor: rule.monitor.as_ref().map(compile_monitor),
             position: rule.position.as_ref().map(compile_position).transpose()?,
             size: rule.size.as_ref().map(compile_size).transpose()?,
-            maximize: rule.maximize,
             fullscreen: rule.fullscreen,
-            pin: rule.pin,
-            minimize: rule.minimize,
-            shade: rule.shade,
             above: rule.above,
-            below: rule.below,
-            decorate: rule.decorate,
             focus: rule.focus,
-            opacity: rule.opacity,
         })
     }
 

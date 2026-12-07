@@ -1,9 +1,6 @@
-// The verb set the WM exposes to the user via keybindings. Server-
-// agnostic by construction -- "view tag 2" / "spawn kitty" / "toggle
-// fullscreen" mean the same thing on X11 and Wayland; only the
-// dispatch (compile to keycodes + grab_keyboard vs xkb keymap +
-// per-seat bindings) is protocol-specific. That dispatch lives in
-// each implementation's keys module; the variants here stay shared.
+// The verb set the compositor exposes to the user via keybindings: "view
+// tag 2" / "spawn kitty" / "toggle fullscreen". The dispatch (the xkb
+// keymap and the seat's bindings) lives in demiurge's keys module.
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -30,7 +27,19 @@ pub enum Action {
     RunPrompt,
     Screenshot,
     Lock,
-    // System controls. Each one shells out to its CLI (wpctl, xbacklight,
+    // The session's own verbs, demiurge's: The system menu under the
+    // bar's logo, whose rows are any of these verbs; the version, host and
+    // kernel in the bar; the config in an editor; SIGKILL to the focused
+    // window's process; and [session]'s sleep, behind the lock, restart
+    // and shut_down.
+    SystemMenu,
+    About,
+    Settings,
+    ForceQuit,
+    Sleep,
+    Restart,
+    ShutDown,
+    // System controls. Each one shells out to its CLI (wpctl, brightnessctl,
     // playerctl), reads the new state, and fires a bar notification.
     VolumeUp,
     VolumeDown,

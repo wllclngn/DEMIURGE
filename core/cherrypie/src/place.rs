@@ -1,6 +1,5 @@
-// Where a rule puts a window, independent of how the window is reached: The
-// standalone X11 backend and the DEMIURGE API both place through here, so a
-// rule means the same thing under either.
+// Where a rule puts a window: The monitor it names and the geometry it
+// gives there.
 
 use crate::rules::{CompiledRule, DimensionVal, MonitorTarget, NamedPosition, PositionTarget, SizeTarget};
 

@@ -1,8 +1,5 @@
-// Layout kind enumeration. The actual arrange function (which calls
-// each protocol's window-positioning API -- ConfigureWindow on X11,
-// xdg_toplevel.set_geometry / wlr_layer_shell on Wayland) lives in
-// each implementation crate; the enum + cycle/parse helpers shared
-// here keep the user-facing model identical across protocols.
+// Layout kind enumeration and its cycle/parse helpers. The arrange
+// function that places the windows lives in demiurge.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {

@@ -47,7 +47,7 @@ fn a_wrong_password_asks_again_and_the_right_one_starts_the_session() {
         seen
     });
 
-    let cfg = LoginConfig { session_cmd: vec!["demiurge-wl-tty".into()], session_env: vec![] };
+    let cfg = LoginConfig { session_cmd: vec!["demiurge".into()], session_env: vec![] };
     let mut login = Login::new(Client::connect(&sock).unwrap(), cfg);
     assert_eq!(login.ask, Ask::Username);
     login.answer(String::new()).unwrap();
@@ -73,5 +73,5 @@ fn a_wrong_password_asks_again_and_the_right_one_starts_the_session() {
     );
     assert_eq!(seen[1]["response"], "wrong");
     assert_eq!(seen[4]["response"], "right");
-    assert_eq!(seen[5]["cmd"][0], "demiurge-wl-tty");
+    assert_eq!(seen[5]["cmd"][0], "demiurge");
 }

@@ -9,7 +9,7 @@ fn the_time_comes_out_in_the_format_asked() {
     assert!(year.chars().all(|c| c.is_ascii_digit()), "{year:?}");
 }
 
-// demiurge-wl's own formatter had a 64-byte buffer, and strftime fills
+// demiurge's own formatter had a 64-byte buffer, and strftime fills
 // nothing when the result does not fit: A long clock_format blanked the
 // bar's clock under Wayland only.
 #[test]
@@ -41,4 +41,21 @@ fn the_second_the_wait_ends_on_is_the_second_read() {
         let second = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         assert_eq!(clock::now("%s"), second.to_string());
     }
+}
+
+// The calendar's arithmetic: A month's days, February's by the leap rule,
+// and the weekday a date falls on.
+#[test]
+fn months_have_their_days_and_dates_their_weekdays() {
+    use demiurge_core::clock::{days_in, today, weekday};
+    assert_eq!([1, 4, 6, 9, 11, 12].map(|month| days_in(2026, month)), [31, 30, 30, 30, 30, 31]);
+    assert_eq!([2023, 2024, 1900, 2000].map(|year| days_in(year, 2)), [28, 29, 28, 29]);
+    // 0 is Sunday.
+    assert_eq!(weekday(2026, 2, 1), 0);
+    assert_eq!(weekday(2026, 12, 1), 2);
+    assert_eq!(weekday(2024, 2, 29), 4);
+    assert_eq!(weekday(2000, 1, 1), 6);
+    assert_eq!(weekday(1970, 1, 1), 4);
+    let (year, month, day) = today();
+    assert!(year >= 2026 && (1..=12).contains(&month) && (1..=days_in(year, month)).contains(&day), "today is {year}-{month}-{day}");
 }

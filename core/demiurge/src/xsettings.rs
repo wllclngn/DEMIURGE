@@ -1,6 +1,6 @@
 // XSETTINGS: The settings DEMIURGE serves to X11 GTK and Qt apps and the
-// _XSETTINGS_SETTINGS property they are written into, shared by the X11
-// stack's manager and demiurge-wl's on XWayland.
+// _XSETTINGS_SETTINGS property they are written into, for demiurge's
+// manager on XWayland.
 //
 // Protocol: https://specifications.freedesktop.org/xsettings-spec/0.5/
 //
@@ -60,8 +60,29 @@ fn settings(cfg: &Config) -> Vec<(&'static str, Value)> {
     s
 }
 
+/// The settings the config names, kept to be written again as the font DPI
+/// changes: That one is the monitors' to say, not the config's alone.
+pub struct Settings(Vec<(&'static str, Value)>);
+
+impl Settings {
+    pub fn of(cfg: &Config) -> Self {
+        Self(settings(cfg))
+    }
+
+    /// The _XSETTINGS_SETTINGS property: These settings and, where `dpi`
+    /// is not 0, `Xft/DPI`, which Xft counts in 1024ths of a dot per inch.
+    pub fn serialize(&self, dpi: u32, serial: u32) -> Vec<u8> {
+        let dpi = (dpi > 0).then(|| ("Xft/DPI", Value::Int(dpi.saturating_mul(1024).min(i32::MAX as u32) as i32)));
+        let items: Vec<&(&'static str, Value)> = self.0.iter().chain(dpi.iter()).collect();
+        serialize_items(&items, serial)
+    }
+}
+
 pub fn serialize(cfg: &Config, serial: u32) -> Vec<u8> {
-    let items = settings(cfg);
+    Settings::of(cfg).serialize(0, serial)
+}
+
+fn serialize_items(items: &[&(&'static str, Value)], serial: u32) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::with_capacity(64 + items.len() * 32);
 
     buf.push(1); // LSBFirst -- DEMIURGE only targets little-endian
@@ -69,7 +90,7 @@ pub fn serialize(cfg: &Config, serial: u32) -> Vec<u8> {
     buf.extend_from_slice(&serial.to_le_bytes());
     buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
 
-    for (name, value) in &items {
+    for (name, value) in items {
         let ty: u8 = match value {
             Value::Int(_) => 0,
             Value::Str(_) => 1,

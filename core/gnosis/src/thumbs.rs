@@ -4,15 +4,13 @@
 // Thumb::MTime). A thumbnail any application made is reused, and the ones
 // GNOSIS makes are shared. A failure is remembered under
 // thumbnails/fail/gnosis/ so a broken file is not decoded again until it
-// changes. The work runs on a worker thread; GNOSIS draws the grey card until
-// the answer arrives.
+// changes. The back makes them on threads of their own, and the view draws
+// each as a Picture: Fitted into the square of a row's icon.
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::UNIX_EPOCH;
 
 pub const SIZE: u32 = 128;
@@ -160,6 +158,39 @@ fn read(file: &Path, uri: &str, mtime: u64) -> Option<(Thumb, bool)> {
     Some((Thumb { width: frame.width, height: frame.height, rgba }, current))
 }
 
+/// A thumbnail as a window draws it: The image in the middle of a square
+/// `side` pixels across, shrunk to fit it with its shape kept, the rest of
+/// the square clear. Premultiplied ARGB in the words Cairo keeps, a row
+/// after a row, `side` words to a row.
+pub struct Picture {
+    pub side: u32,
+    pub argb: Box<[u8]>,
+}
+
+/// A thumbnail fitted into a square `side` pixels across: One smaller than
+/// the square keeps its size.
+pub fn picture(thumb: Thumb, side: u32) -> Option<Picture> {
+    let (w, h) = (thumb.width, thumb.height);
+    if w == 0 || h == 0 || side == 0 {
+        return None;
+    }
+    let image = image::RgbaImage::from_raw(w, h, thumb.rgba)?;
+    let scale = (f64::from(side) / f64::from(w.max(h))).min(1.0);
+    let fit = |n: u32| ((f64::from(n) * scale).round() as u32).clamp(1, side);
+    let (fw, fh) = (fit(w), fit(h));
+    let image = if (fw, fh) == (w, h) { image } else { image::imageops::thumbnail(&image, fw, fh) };
+    let (left, top) = ((side - fw) / 2, (side - fh) / 2);
+    let mut argb = vec![0; (side * side * 4) as usize];
+    for (x, y, pixel) in image.enumerate_pixels() {
+        let [r, g, b, a] = pixel.0;
+        let laid = |c: u8| (u32::from(c) * u32::from(a) + 127) / 255;
+        let word = (u32::from(a) << 24) | (laid(r) << 16) | (laid(g) << 8) | laid(b);
+        let at = (((top + y) * side + left + x) * 4) as usize;
+        argb[at..at + 4].copy_from_slice(&word.to_ne_bytes());
+    }
+    Some(Picture { side, argb: argb.into() })
+}
+
 // Decode and shrink an image to fit SIZE x SIZE; a smaller one keeps its
 // size.
 fn make(path: &Path, len: u64) -> Option<Thumb> {
@@ -194,54 +225,4 @@ fn write(file: &Path, uri: &str, mtime: u64, thumb: &Thumb) -> Option<()> {
         return None;
     }
     fs::rename(&temp, file).ok()
-}
-
-// The thumbnail thread: Paths in, thumbnails out, an eventfd to wake the
-// event loop when one is ready.
-pub struct Worker {
-    requests: mpsc::Sender<PathBuf>,
-    results: mpsc::Receiver<(PathBuf, Option<Thumb>)>,
-    wake: OwnedFd,
-}
-
-impl Worker {
-    pub fn start(root: PathBuf) -> Option<Self> {
-        let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if raw < 0 {
-            return None;
-        }
-        let wake = unsafe { OwnedFd::from_raw_fd(raw) };
-        let signal = wake.try_clone().ok()?;
-        let (requests, inbox) = mpsc::channel::<PathBuf>();
-        let (outbox, results) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("gnosis-thumbs".into())
-            .spawn(move || {
-                for path in inbox {
-                    let thumb = thumbnail(&path, &root);
-                    if outbox.send((path, thumb)).is_err() {
-                        break;
-                    }
-                    let one: u64 = 1;
-                    unsafe { libc::write(signal.as_raw_fd(), (&one as *const u64).cast(), 8) };
-                }
-            })
-            .ok()?;
-        Some(Self { requests, results, wake })
-    }
-
-    pub fn ask(&self, path: PathBuf) {
-        let _ = self.requests.send(path);
-    }
-
-    pub fn fd(&self) -> RawFd {
-        self.wake.as_raw_fd()
-    }
-
-    // The thumbnails ready since the last call.
-    pub fn take(&self) -> Vec<(PathBuf, Option<Thumb>)> {
-        let mut count = 0u64;
-        unsafe { libc::read(self.wake.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
-        self.results.try_iter().collect()
-    }
 }

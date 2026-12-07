@@ -1,0 +1,104 @@
+# DEMIURGE, built from the checkout this file sits in, for whoever installs
+# nothing but through makepkg. Nothing is published to the AUR.
+#
+#   cd contrib/arch && makepkg -si
+
+pkgname=demiurge
+pkgver=0.10.0
+pkgrel=1
+pkgdesc='An opinionated Linux desktop: A Wayland compositor with its lock and login screen, screenshots, file manager, color temperature and window policy'
+arch=('x86_64')
+url='https://github.com/wllclngn/DEMIURGE'
+license=('GPL-2.0-only')
+depends=('cairo' 'pango' 'librsvg' 'glib2' 'libxkbcommon' 'libinput' 'seatd' 'mesa' 'systemd-libs' 'pam' 'libgcc'
+         'glibc' 'noto-fonts')
+makedepends=('rust' 'pkgconf' 'wayland' 'libdrm' 'python' 'cmake' 'git')
+optdepends=('greetd: the login screen'
+            'cage: hosts the login screen'
+            'xorg-xwayland: X11 applications'
+            'wireplumber: the volume keys (wpctl)'
+            'playerctl: the media keys'
+            'brightnessctl: the brightness keys'
+            'udisks2: drives in GNOSIS'
+            'xdg-utils: files opened from GNOSIS (xdg-open)')
+backup=('etc/xdg/demiurge/config.toml' 'etc/pam.d/gordian_knot')
+install=demiurge.install
+options=('!debug')
+
+# One source: montauk, whose sort and search core (sublimation, at
+# montauk/sublimation) GNOSIS is built on. build() points GNOSIS's build
+# script at $srcdir/montauk through MONTAUK_DIR, as OUROBOROS's package
+# points its own build. A branch's checksum changes with every commit, so
+# SKIP is the right one.
+source=("montauk::git+https://github.com/wllclngn/montauk.git")
+sha256sums=('SKIP')
+
+# The checkout: Two directories above this file.
+_root="$(realpath "$startdir/../..")"
+
+build() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  export MONTAUK_DIR="$srcdir/montauk"
+  # No build path in the binaries: Not the checkout's, the target's or the
+  # dependencies' in cargo's home. Encoded, a flag per field, since a path
+  # may hold a space.
+  local flags=(${RUSTFLAGS:-} "--remap-path-prefix=$_root=/usr/src/demiurge"
+               "--remap-path-prefix=$srcdir=/usr/src/demiurge"
+               "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/usr/src/cargo")
+  export CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; printf '%s' "${flags[*]}")"
+  unset RUSTFLAGS
+  cargo build --release --locked -p demiurge -p gordian_knot -p abraxas -p cherrypie -p medusa -p gnosis
+}
+
+package() {
+  cd "$_root"
+  local release="$srcdir/target/release" bin="$pkgdir/usr/lib/demiurge/bin"
+
+  # The binaries, GORDIAN KNOT setuid root: The VT lock's holder becomes
+  # root; the rest of it drops to the user.
+  install -Dm4755 "$release/gordian_knot" "$bin/gordian_knot"
+  local name
+  for name in demiurge abraxas cherrypie medusa gnosis; do
+    install -Dm755 "$release/$name" "$bin/$name"
+  done
+  install -dm755 "$pkgdir/usr/bin"
+  ln -s /usr/lib/demiurge/bin/demiurge "$pkgdir/usr/bin/demiurge"
+
+  # The session entry, GNOSIS's entry, the target, the ABRAXAS and cherrypie
+  # units and greetd's config as the installer writes them, under /usr.
+  python - "$pkgdir" <<'EOF'
+import importlib.util
+import sys
+from pathlib import Path
+
+pkg = Path(sys.argv[1])
+
+
+def put(dst: str, text: str) -> None:
+    path = pkg / dst.lstrip("/")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text.replace("/usr/local/lib/demiurge", "/usr/lib/demiurge")
+                    .replace("/usr/local/bin/", "/usr/bin/"))
+
+
+spec = importlib.util.spec_from_file_location("manifest", "manifest.py")
+manifest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(manifest)
+put(str(manifest.DESKTOP), manifest.DESKTOP_CONTENT)
+put(str(manifest.GNOSIS_DESKTOP), manifest.GNOSIS_DESKTOP_CONTENT)
+for unit in ("demiurge.target", "abraxas.service", "cherrypie.service"):
+    put(f"/usr/lib/systemd/user/{unit}", Path("contrib/systemd", unit).read_text())
+put("/usr/share/demiurge/greetd.toml", Path("contrib/greetd/config.toml").read_text()
+    .replace("/usr/local/bin/gordian_knot", "/usr/lib/demiurge/bin/gordian_knot"))
+EOF
+  local wants="$pkgdir/usr/lib/systemd/user/demiurge.target.wants"
+  install -dm755 "$wants"
+  ln -s ../abraxas.service "$wants/abraxas.service"
+  ln -s ../cherrypie.service "$wants/cherrypie.service"
+
+  install -Dm644 config.default.toml "$pkgdir/etc/xdg/demiurge/config.toml"
+  printf 'auth include system-auth\n' | install -Dm644 /dev/stdin "$pkgdir/etc/pam.d/gordian_knot"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/demiurge/README.md"
+  install -Dm644 CONFIG.md "$pkgdir/usr/share/doc/demiurge/CONFIG.md"
+}

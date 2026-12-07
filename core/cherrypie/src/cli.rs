@@ -1,7 +1,5 @@
-// The command line both binaries run, each with the display it serves and
-// its backend, if it has one.
+// The daemon's command line, for the display its binary serves.
 
-use crate::backend::Backend;
 use crate::config;
 use crate::daemon;
 
@@ -73,9 +71,8 @@ fn print_help() {
     println!("    -V, --version          Show version");
 }
 
-/// Run the daemon for the display `display_var` names, acting through the
-/// backend `backend` opens (given the signal fd), if any.
-pub fn main(display_var: &str, backend: impl FnOnce(i32) -> Result<Option<Box<dyn Backend>>, String>) {
+/// Run the daemon for the display `display_var` names.
+pub fn main(display_var: &str) {
     match parse_args() {
         Command::Help => {
             print_help();
@@ -107,15 +104,7 @@ pub fn main(display_var: &str, backend: impl FnOnce(i32) -> Result<Option<Box<dy
             // Signal handling before anything else so shutdown works during init
             let signal_fd = daemon::setup_signalfd();
 
-            let backend = match backend(signal_fd) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("[cherrypie] {}", e);
-                    std::process::exit(1);
-                }
-            };
-
-            daemon::run(backend, &display, &paths.config_file, dry_run, signal_fd, learn_after);
+            daemon::run(&display, &paths.config_file, dry_run, signal_fd, learn_after);
         }
     }
 }

@@ -4,10 +4,7 @@
 //! Dawn is its inverse: night -> day over DAWN_DURATION centered on sunrise.
 //! Manual overrides use the same sigmoid over [0, duration].
 
-use crate::{
-    DAWN_DURATION, DAWN_OFFSET, DUSK_DURATION, DUSK_OFFSET, SIGMOID_STEEPNESS, TEMP_DAY_CLEAR, TEMP_DAY_DARK,
-    TEMP_NIGHT,
-};
+use crate::{DAWN_DURATION, DAWN_OFFSET, DUSK_DURATION, DUSK_OFFSET, SIGMOID_STEEPNESS, TEMP_DAY, TEMP_NIGHT};
 use crate::solar;
 
 const SECONDS_PER_DAY: i64 = 86400;
@@ -23,13 +20,8 @@ pub fn sigmoid_norm(x: f64, steepness: f64) -> f64 {
     (raw - low) / (high - low)
 }
 
-pub fn calculate_solar_temp(
-    minutes_from_sunrise: f64,
-    minutes_to_sunset: f64,
-    cloud_factor: f64,
-) -> i32 {
-    let day_temp = (TEMP_DAY_CLEAR as f64
-        - cloud_factor * (TEMP_DAY_CLEAR - TEMP_DAY_DARK) as f64) as i32;
+pub fn calculate_solar_temp(minutes_from_sunrise: f64, minutes_to_sunset: f64) -> i32 {
+    let day_temp = TEMP_DAY;
     let night_temp = TEMP_NIGHT;
 
     let dawn_half = DAWN_DURATION / 2.0;

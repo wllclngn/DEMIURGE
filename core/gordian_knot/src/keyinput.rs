@@ -1,6 +1,6 @@
-// What a key does to the password field, for every lock: Each decodes its
-// keys through xkbcommon (the X11 lock with the server's own layout, the
-// Wayland lock with the compositor's keymap) and maps the keysym here.
+// What a key does to the password field, in the session lock and the
+// greeter: Each decodes its keys through xkbcommon with the compositor's
+// keymap and maps the keysym here.
 
 use xkbcommon::xkb;
 

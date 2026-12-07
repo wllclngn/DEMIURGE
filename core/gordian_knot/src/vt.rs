@@ -1,10 +1,10 @@
 // VT lock: Acquire a fresh Linux console, lock VT switching, prompt for the
-// password on it, verify through PAM. The X server sees no input while its
-// VT is not the active one, so no X client can watch the password go by,
-// as one can watch an in-X lock through XInput2 raw events.
+// password on it, verify through PAM. The compositor sees no input while
+// its VT is not the active one, so none of its clients can watch the
+// password go by.
 //
-// The prompt is the X11 lock's own SYSTEM and USER panels, drawn by the
-// same sandboxed UI child into the framebuffer (fb.rs) with the console in
+// The prompt is the lock's SYSTEM and USER panels, drawn by the sandboxed
+// UI child into the framebuffer (fb.rs) with the console in
 // graphics mode, or a text prompt where there is no 32-bit framebuffer.
 // Before switching is locked a warden (warden.rs) is in place to give the
 // console back and lock again should the holder die.
@@ -27,7 +27,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 use crate::LockError;
-use crate::privsep::{self, Ident};
+use crate::privsep::Ident;
 use crate::secret::Secret;
 use crate::ui::{Target, UiChild};
 use crate::warden::Warden;
@@ -186,7 +186,6 @@ pub fn lock(prompt: &str, ident: &Ident, sandbox: bool, relock: &CStr) -> Result
     warden.took(session.tty_num, session.prev_vt);
 
     let mut panels = Panels::start(session.tty_fd, ident, sandbox);
-    privsep::signal_ready();
     let code = match panels.as_mut() {
         Some(p) => graphics_loop(session.tty_fd, &mut p.ui, ident, &mut secret),
         None => prompt_loop(session.tty_fd, ident, prompt, &mut secret),

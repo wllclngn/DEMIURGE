@@ -47,13 +47,13 @@ fn post_auth_message_response_acks_info() {
 #[test]
 fn start_session_serialization() {
     let req = Request::StartSession {
-        cmd: vec!["demiurge-wl".to_string()],
+        cmd: vec!["demiurge".to_string()],
         env: vec!["XDG_SESSION_TYPE=wayland".to_string()],
     };
     let body = serde_json::to_string(&req).unwrap();
     assert_eq!(
         body,
-        r#"{"type":"start_session","cmd":["demiurge-wl"],"env":["XDG_SESSION_TYPE=wayland"]}"#
+        r#"{"type":"start_session","cmd":["demiurge"],"env":["XDG_SESSION_TYPE=wayland"]}"#
     );
 }
 

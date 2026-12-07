@@ -2,10 +2,10 @@
 name = "gordian_knot-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
-# What both stacks' GORDIAN KNOT binaries share; nothing of either display
-# server but the greeter, a Wayland client of cage whatever session it
-# starts.
+# GORDIAN KNOT's VT lock, greeter and renderer; the binary,
+# crates/gordian_knot/, adds the session lock.
 [dependencies]
 demiurge-core = { path = "../demiurge" }
 cairo-rs = { version = "0.20", features = ["png"] }
@@ -16,9 +16,9 @@ serde_json = "1"
 libc = "0.2"
 xkbcommon = "0.8"
 memmap2 = "0.9"
-# The greeter inside cage. Versions match demiurge-wl's smithay transitive
+# The greeter inside cage. Versions match demiurge's smithay transitive
 # deps so cargo resolves to one build of each.
-demiurge-wl-client = { path = "../../wayland/client" }
+demiurge-client = { path = "../../crates/client" }
 smithay-client-toolkit = { version = "0.19", default-features = false }
 wayland-client = "0.31"
 

@@ -16,8 +16,8 @@
 # greeter can only emit terminal escape sequences (no anti-aliased
 # glyphs); cage -- a tiny single-purpose kiosk Wayland compositor, the
 # standard greetd companion -- lets gordian_knot --login run as a
-# Wayland client and render properly. The session it launches can be
-# X11 or Wayland regardless; cage only hosts the greeter.
+# Wayland client and render properly. cage only hosts the greeter, not
+# the session it launches.
 
 [terminal]
 # The VT the greeter runs on.
@@ -33,14 +33,10 @@ command = "cage -s -- /usr/local/bin/gordian_knot --login"
 user = "greeter"
 
 # The session command gordian_knot --login asks greetd to start on a
-# successful login is NOT set here -- it comes from the user's
-# ~/.config/demiurge/config.toml:
+# successful login is NOT set here. Unset, it is DEMIURGE's own session
+# beside the greeter; the user's ~/.config/demiurge/config.toml can name
+# another:
 #
 #   [gordian_knot]
-#   session_cmd = ["startx", "/usr/local/bin/demiurge"]
-#   session_env = ["XDG_SESSION_TYPE=x11", "OZONE_PLATFORM=x11"]
-#
-# For the Wayland session instead:
-#
-#   session_cmd = ["/usr/local/bin/demiurge-wl-tty"]
+#   session_cmd = ["/usr/local/bin/demiurge"]
 #   session_env = ["XDG_SESSION_TYPE=wayland"]

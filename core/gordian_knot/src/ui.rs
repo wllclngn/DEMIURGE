@@ -1,20 +1,21 @@
 // The lock's UI child: Draws the SYSTEM and USER panels, and nothing else,
-// into the X11 lock window (the X11 binary's `--ui FD WINDOW`) or into the
-// framebuffer of the VT lock (`--ui-fb FD FBFD`, either binary). It runs as
-// the user with NO_NEW_PRIVS, re-exec'd from the holder, and never sees the
-// password: The holder sends it only the number of characters typed, a busy
-// flag and a status line.
+// into the framebuffer of the VT lock (`--ui-fb FD FBFD`) or into a buffer
+// the session lock's holder shows on a monitor (`--ui-shm FD MEMFD W H`).
+// It runs as the user with NO_NEW_PRIVS, re-exec'd from the holder, and
+// never sees the password: The holder sends it only the number of
+// characters typed, a busy flag and a status line.
 //
-// Each panel is its own persistent surface, put to the window as one
-// checked put_image (a few hundred KB, far under the server's request limit
-// at any screen size) or copied into the mapped framebuffer, and only the
-// panel whose content changed is sent (the 1 Hz tick touches SYSTEM only).
+// Each panel is its own persistent surface, copied into the mapped
+// framebuffer or buffer, and only the panel whose content changed is drawn
+// again (the 1 Hz tick touches SYSTEM only).
 // Once the first frame is out the child reports "painted" (the holder takes
 // input only after that) and sandboxes itself with landlock + seccomp; the
 // framebuffer is mapped before, so drawing into it needs no syscall.
 //
 // Holder -> child: 'S' u16-LE dots, u8 busy, UTF-8 status (one datagram).
-// Child -> holder: 'P' once the first frame is out.
+// Child -> holder: 'P' once the first frame is out; from a shared buffer's
+// renderer, 'D' and four i32-LE (x, y, width, height) for each part of the
+// buffer it has drawn, which the holder then shows.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,31 +30,22 @@ const RESPAWN_INTERVAL: Duration = Duration::from_secs(1);
 // Where the holder's renderer draws.
 #[derive(Clone, Copy)]
 pub enum Target {
-    // The X11 lock window, drawn by the X11 binary's renderer.
-    Window(u32),
     // An fbdev fd the holder opened; the child maps it.
     Framebuffer(RawFd),
+    // A buffer of the session lock's holder, `width` by `height` XRGB
+    // pixels behind `fd`; the child maps it.
+    Shm { fd: RawFd, width: i32, height: i32 },
 }
 
-/// What the renderer draws into: The VT lock's framebuffer here, the X11
-/// lock window in the X11 binary.
+/// What the renderer draws into: The VT lock's framebuffer, or a buffer of
+/// the session lock's holder.
 pub trait Output {
     /// The rectangle the panels center on.
     fn rect(&self) -> (i32, i32, i32, i32);
-    /// Paint all of it `bg` before the first panel; a window has a
-    /// background of its own.
-    fn clear(&mut self, _bg: (f64, f64, f64)) {}
+    /// Paint all of it `bg` before the first panel.
+    fn clear(&mut self, bg: (f64, f64, f64));
     /// Put a panel's RGB24 rows, `stride` bytes apart, at `rect`.
     fn put(&mut self, data: &[u8], stride: usize, rect: (i32, i32, i32, i32)) -> Result<(), String>;
-    /// An fd the renderer polls for the output's events, or -1.
-    fn fd(&self) -> RawFd {
-        -1
-    }
-    /// The output's pending events read; true when the panels must be
-    /// drawn again.
-    fn exposed(&mut self) -> Result<bool, String> {
-        Ok(false)
-    }
 }
 
 /// The VT lock's framebuffer, mapped before the sandbox, so drawing into it
@@ -81,19 +73,83 @@ impl Output for Framebuffer {
 
     // The framebuffer still shows the console.
     fn clear(&mut self, bg: (f64, f64, f64)) {
-        let to = |c: f64| (c * 255.0).round() as u32;
-        let pixel = ((to(bg.0) << 16) | (to(bg.1) << 8) | to(bg.2)).to_ne_bytes();
-        for row in 0..self.info.height as usize {
-            let start = self.info.offset + row * self.info.stride;
-            for px in self.map[start..start + self.info.width as usize * 4].chunks_exact_mut(4) {
-                px.copy_from_slice(&pixel);
-            }
-        }
+        fill(&mut self.map, &self.info, bg);
     }
 
     fn put(&mut self, data: &[u8], stride: usize, rect: (i32, i32, i32, i32)) -> Result<(), String> {
         blit(&mut self.map, &self.info, data, stride, rect);
         Ok(())
+    }
+}
+
+/// A buffer of the session lock's holder, which shows it on a monitor:
+/// Mapped before the sandbox, so drawing into it takes no syscall, and each
+/// part drawn is named to the holder over the socket, which takes one send.
+pub struct Shm {
+    map: memmap2::MmapMut,
+    info: fb::Info,
+    sock: RawFd,
+}
+
+impl Shm {
+    pub fn open(fd: RawFd, sock: RawFd, width: i32, height: i32) -> Result<Self, String> {
+        if width <= 0 || height <= 0 {
+            return Err(format!("a buffer {}x{}", width, height));
+        }
+        let info = fb::Info { width, height, stride: width as usize * 4, offset: 0, len: width as usize * height as usize * 4 };
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let map = unsafe { memmap2::MmapOptions::new().len(info.len).map_mut(&file) }.map_err(|e| format!("map the buffer: {}", e))?;
+        Ok(Shm { map, info, sock })
+    }
+
+    fn drew(&self, rect: (i32, i32, i32, i32)) {
+        let msg = encode_drew(rect);
+        unsafe { libc::send(self.sock, msg.as_ptr() as *const libc::c_void, msg.len(), libc::MSG_NOSIGNAL) };
+    }
+}
+
+impl Output for Shm {
+    fn rect(&self) -> (i32, i32, i32, i32) {
+        (0, 0, self.info.width, self.info.height)
+    }
+
+    fn clear(&mut self, bg: (f64, f64, f64)) {
+        fill(&mut self.map, &self.info, bg);
+        self.drew((0, 0, self.info.width, self.info.height));
+    }
+
+    fn put(&mut self, data: &[u8], stride: usize, rect: (i32, i32, i32, i32)) -> Result<(), String> {
+        blit(&mut self.map, &self.info, data, stride, rect);
+        self.drew(rect);
+        Ok(())
+    }
+}
+
+/// What a renderer tells its holder: Its first frame is out, or a part of a
+/// shared buffer is drawn (x, y, width, height).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    Painted,
+    Drew(i32, i32, i32, i32),
+}
+
+pub fn encode_drew((x, y, w, h): (i32, i32, i32, i32)) -> [u8; 17] {
+    let mut msg = [0u8; 17];
+    msg[0] = b'D';
+    for (i, v) in [x, y, w, h].into_iter().enumerate() {
+        msg[1 + i * 4..5 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    msg
+}
+
+pub fn parse_told(b: &[u8]) -> Option<Told> {
+    match b {
+        [b'P'] => Some(Told::Painted),
+        [b'D', rest @ ..] if rest.len() == 16 => {
+            let v = |i: usize| i32::from_le_bytes([rest[i * 4], rest[i * 4 + 1], rest[i * 4 + 2], rest[i * 4 + 3]]);
+            Some(Told::Drew(v(0), v(1), v(2), v(3)))
+        }
+        _ => None,
     }
 }
 
@@ -161,14 +217,10 @@ pub fn run(sock: RawFd, open: impl FnOnce() -> Result<Box<dyn Output>, String>, 
         }
     }
 
-    let xfd = p.out.fd();
     let mut buf = [0u8; 512];
     loop {
-        let mut fds = [
-            libc::pollfd { fd: sock, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
-        ];
-        unsafe { libc::poll(fds.as_mut_ptr(), 2, ms_to_next_second()) };
+        let mut fds = [libc::pollfd { fd: sock, events: libc::POLLIN, revents: 0 }];
+        unsafe { libc::poll(fds.as_mut_ptr(), 1, ms_to_next_second()) };
 
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             let n = unsafe { libc::recv(sock, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
@@ -183,20 +235,6 @@ pub fn run(sock: RawFd, open: impl FnOnce() -> Result<Box<dyn Output>, String>, 
                     eprintln!("[gordian_knot ui] {}", e);
                     return 1;
                 }
-            }
-        }
-
-        let exposed = match p.out.exposed() {
-            Ok(exposed) => exposed,
-            Err(e) => {
-                eprintln!("[gordian_knot ui] {}", e);
-                return 1;
-            }
-        };
-        if exposed {
-            if let Err(e) = p.draw_sys().and_then(|_| p.draw_usr()) {
-                eprintln!("[gordian_knot ui] {}", e);
-                return 1;
             }
         }
 
@@ -230,7 +268,9 @@ fn send_byte(sock: RawFd, b: u8) {
     unsafe { libc::send(sock, &b as *const u8 as *const libc::c_void, 1, libc::MSG_NOSIGNAL) };
 }
 
-fn ms_to_next_second() -> i32 {
+/// A poll timeout that ends just past the wall clock's next second, which
+/// is all an idle lock wakes for: The TIME row.
+pub fn ms_to_next_second() -> i32 {
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).subsec_millis();
     (1000 - ms as i32).max(10)
 }
@@ -370,6 +410,18 @@ impl Panels {
     }
 }
 
+// Every pixel of the screen `bg`.
+fn fill(map: &mut [u8], info: &fb::Info, bg: (f64, f64, f64)) {
+    let to = |c: f64| (c * 255.0).round() as u32;
+    let pixel = ((to(bg.0) << 16) | (to(bg.1) << 8) | to(bg.2)).to_ne_bytes();
+    for row in 0..info.height as usize {
+        let start = info.offset + row * info.stride;
+        for px in map[start..start + info.width as usize * 4].chunks_exact_mut(4) {
+            px.copy_from_slice(&pixel);
+        }
+    }
+}
+
 // Copy a region's RGB24 rows into the XRGB framebuffer at (x, y), clipped to
 // the screen.
 fn blit(map: &mut [u8], info: &fb::Info, data: &[u8], src_stride: usize, (x, y, w, h): (i32, i32, i32, i32)) {
@@ -399,6 +451,8 @@ pub struct UiChild {
     pid: i32,
     sock: OwnedFd,
     spawned_at: Instant,
+    // The child has exited and been reaped; another is to be started.
+    gone: bool,
 }
 
 impl UiChild {
@@ -408,7 +462,7 @@ impl UiChild {
         let exe = std::fs::read_link("/proc/self/exe").map_err(|e| format!("/proc/self/exe: {}", e))?;
         let exe = std::ffi::CString::new(exe.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
         let (pid, sock) = start(&exe, ident, target, sandbox)?;
-        Ok(UiChild { exe, ident: ident.clone(), target, sandbox, pid, sock, spawned_at: Instant::now() })
+        Ok(UiChild { exe, ident: ident.clone(), target, sandbox, pid, sock, spawned_at: Instant::now(), gone: false })
     }
 
     pub fn sock(&self) -> RawFd {
@@ -434,6 +488,20 @@ impl UiChild {
         false
     }
 
+    /// What the renderer has said since it was last asked, none of it
+    /// waited for.
+    pub fn told(&self) -> Vec<Told> {
+        let mut said = Vec::new();
+        let mut buf = [0u8; 32];
+        loop {
+            let n = unsafe { libc::recv(self.sock(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), libc::MSG_DONTWAIT) };
+            if n <= 0 {
+                return said;
+            }
+            said.extend(parse_told(&buf[..n as usize]));
+        }
+    }
+
     pub fn send(&self, dots: usize, busy: bool, status: &str) {
         let msg = encode_state(dots, busy, status);
         unsafe {
@@ -446,12 +514,14 @@ impl UiChild {
         };
     }
 
-    // Reap a dead UI child and start another. True when a new one started
-    // (the caller resends the current state).
+    // Reap a dead UI child and start another, no sooner than
+    // RESPAWN_INTERVAL after the last: One that dies as it starts is tried
+    // again at that pace, where it was reaped and never restarted. True
+    // when a new one started (the caller resends the current state).
     pub fn supervise(&mut self) -> bool {
         let mut status = 0;
-        let gone = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } == self.pid;
-        if !gone || self.spawned_at.elapsed() < RESPAWN_INTERVAL {
+        self.gone |= unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } == self.pid;
+        if !self.gone || self.spawned_at.elapsed() < RESPAWN_INTERVAL {
             return false;
         }
         eprintln!("[gordian_knot] UI child exited; the lock holds, restarting it");
@@ -460,6 +530,7 @@ impl UiChild {
                 self.pid = pid;
                 self.sock = sock;
                 self.spawned_at = Instant::now();
+                self.gone = false;
                 true
             }
             Err(e) => {
@@ -473,16 +544,20 @@ impl UiChild {
     // SIGKILL: The renderer holds nothing to save, and an unlock must not
     // wait on a child that ignores a gentler signal.
     pub fn stop(&mut self) {
+        if self.gone {
+            return;
+        }
         unsafe {
             libc::kill(self.pid, libc::SIGKILL);
             libc::waitpid(self.pid, std::ptr::null_mut(), 0);
         }
+        self.gone = true;
     }
 }
 
 // Fork, drop to the user with NO_NEW_PRIVS, and re-exec this binary as the
-// UI with the socket on fd 3 (and a framebuffer on fd 4) and nothing else
-// inherited: `--ui 3 WINDOW` or `--ui-fb 3 4`.
+// UI with the socket on fd 3 and a framebuffer or a shared buffer on fd 4,
+// and nothing else inherited: `--ui-fb 3 4` or `--ui-shm 3 4 WIDTH HEIGHT`.
 fn start(exe: &std::ffi::CStr, ident: &Ident, target: Target, sandbox: bool) -> Result<(i32, OwnedFd), String> {
     let mut sv = [0i32; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) } != 0 {
@@ -491,12 +566,13 @@ fn start(exe: &std::ffi::CStr, ident: &Ident, target: Target, sandbox: bool) -> 
     let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
 
     // Everything allocated before fork: The child only makes syscalls.
-    let (win_arg, fb_fd) = match target {
-        Target::Window(win) => (Some(std::ffi::CString::new(win.to_string()).unwrap()), -1),
-        Target::Framebuffer(fd) => (None, fd),
+    let number = |n: i64| std::ffi::CString::new(n.to_string()).unwrap();
+    let (fb_fd, size) = match target {
+        Target::Framebuffer(fd) => (fd, None),
+        Target::Shm { fd, width, height } => (fd, Some((number(width as i64), number(height as i64)))),
     };
-    let mut argv: Vec<&std::ffi::CStr> = match &win_arg {
-        Some(win) => vec![c"gordian_knot", c"--ui", c"3", win],
+    let mut argv: Vec<&std::ffi::CStr> = match &size {
+        Some((width, height)) => vec![c"gordian_knot", c"--ui-shm", c"3", c"4", width, height],
         None => vec![c"gordian_knot", c"--ui-fb", c"3", c"4"],
     };
     if !sandbox {
@@ -519,15 +595,12 @@ fn start(exe: &std::ffi::CStr, ident: &Ident, target: Target, sandbox: bool) -> 
             // Lift both fds clear of 3 and 4 first, so neither move clobbers
             // the other; dup2 then leaves the targets without CLOEXEC.
             let sock = libc::fcntl(theirs.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 20);
-            let fbuf = if fb_fd >= 0 { libc::fcntl(fb_fd, libc::F_DUPFD_CLOEXEC, 20) } else { -1 };
-            let moved = sock >= 0
-                && libc::dup2(sock, 3) == 3
-                && (fb_fd < 0 || (fbuf >= 0 && libc::dup2(fbuf, 4) == 4));
+            let fbuf = libc::fcntl(fb_fd, libc::F_DUPFD_CLOEXEC, 20);
+            let moved = sock >= 0 && libc::dup2(sock, 3) == 3 && fbuf >= 0 && libc::dup2(fbuf, 4) == 4;
             if !moved {
                 libc::_exit(126);
             }
-            let keep = if fb_fd >= 0 { 5u32 } else { 4u32 };
-            libc::syscall(libc::SYS_close_range, keep, u32::MAX, 0u32);
+            libc::syscall(libc::SYS_close_range, 5u32, u32::MAX, 0u32);
             if libc::setresgid(ident.gid, ident.gid, ident.gid) != 0
                 || libc::setresuid(ident.uid, ident.uid, ident.uid) != 0
                 || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0

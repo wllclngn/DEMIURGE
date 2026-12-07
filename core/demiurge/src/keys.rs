@@ -1,7 +1,6 @@
-// Keybind config read the same by both stacks: Each `[[keybind]]`'s
-// action and its args as an Action, and a key's name as its X11/XKB
-// keysym, the number space the X11 server and xkbcommon share. Turning
-// a keysym into what a key press matches against stays per stack.
+// Keybind config: Each `[[keybind]]`'s action and its args as an Action,
+// and a key's name as its X11/XKB keysym, xkbcommon's number space.
+// Turning a keysym into what a key press matches against is demiurge's.
 
 use crate::Action;
 
@@ -46,6 +45,13 @@ pub fn parse_action(action: &str, args: &Option<String>, idx: usize) -> Result<A
         "run_prompt" => Ok(Action::RunPrompt),
         "screenshot" => Ok(Action::Screenshot),
         "lock" => Ok(Action::Lock),
+        "system_menu" => Ok(Action::SystemMenu),
+        "about" => Ok(Action::About),
+        "settings" => Ok(Action::Settings),
+        "force_quit" => Ok(Action::ForceQuit),
+        "sleep" => Ok(Action::Sleep),
+        "restart" => Ok(Action::Restart),
+        "shut_down" => Ok(Action::ShutDown),
         "volume_up" => Ok(Action::VolumeUp),
         "volume_down" => Ok(Action::VolumeDown),
         "volume_mute" => Ok(Action::VolumeMute),

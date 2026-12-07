@@ -41,14 +41,10 @@ impl Server {
         self.conns.iter().map(|c| c.stream.as_raw_fd()).collect()
     }
 
-    pub fn connected(&self) -> bool {
-        !self.conns.is_empty()
-    }
-
     pub fn accept(&mut self) {
         while let Ok((stream, _)) = self.listener.accept() {
             if stream.set_nonblocking(true).is_ok() {
-                eprintln!("[cherrypie] api: client connected; X11 actions stand down");
+                eprintln!("[cherrypie] api: client connected");
                 self.conns.push(Conn { stream, buf: Vec::new() });
             }
         }
@@ -89,13 +85,9 @@ impl Server {
                 }
             }
         }
-        let any_closed = !closed.is_empty();
         for i in closed.into_iter().rev() {
             self.conns.remove(i);
             eprintln!("[cherrypie] api: client disconnected");
-        }
-        if any_closed && !self.connected() {
-            eprintln!("[cherrypie] api: no client; X11 actions resume");
         }
     }
 }

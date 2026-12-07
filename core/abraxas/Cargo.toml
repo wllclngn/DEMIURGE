@@ -2,7 +2,8 @@
 name = "abraxas-core"
 version.workspace = true
 edition = "2021"
-description = "Dynamic color temperature daemon with weather awareness: What both stacks' binaries share"
+license.workspace = true
+description = "DEMIURGE's color temperature daemon: All of it but the display's gamma"
 
 [lib]
 name = "abraxas"
@@ -12,7 +13,3 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 libc = "0.2"
-
-[features]
-default = ["noaa"]
-noaa = []

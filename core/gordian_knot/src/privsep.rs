@@ -2,12 +2,12 @@
 //
 // The binary is setuid-root. Every mode decides its privilege first thing:
 //
-//   lock holder (X11 / VT)  becomes root fully (real uid 0 too), so the
+//   VT lock holder          becomes root fully (real uid 0 too), so the
 //                           user's own processes cannot signal it; holds the
-//                           grab or the VT and runs PAM in forked children
+//                           VT and runs PAM in forked children
 //   UI child                drops to the user, sets NO_NEW_PRIVS, re-execs,
 //                           then sandboxes itself after its first frame
-//   daemon, --wl, --login   drop to the user at once and stay there
+//   session lock, --login   drop to the user at once and stay there
 //
 // NO_NEW_PRIVS is never set on a process that runs PAM: It makes the
 // kernel ignore unix_chkpwd's setuid bit, and every password then fails.
@@ -53,7 +53,7 @@ pub fn drop_to_user(id: &Ident) -> Result<(), String> {
 }
 
 // Real uid 0 as well as effective: A process whose real uid is the user's
-// can be killed by that user, and killing the grab holder unlocks X11.
+// can be killed by that user.
 pub fn become_root() -> Result<(), String> {
     unsafe {
         if libc::geteuid() != 0 {
@@ -77,14 +77,3 @@ pub fn harden_holder() {
     let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
 }
 
-// Write one byte to the readiness fd the daemon passes in GK_READY_FD, so
-// it knows the lock is up (lock-before-suspend waits on it), then close it.
-pub fn signal_ready() {
-    let Some(fd) = std::env::var("GK_READY_FD").ok().and_then(|v| v.parse::<i32>().ok()) else {
-        return;
-    };
-    unsafe {
-        libc::write(fd, b"1".as_ptr() as *const libc::c_void, 1);
-        libc::close(fd);
-    }
-}

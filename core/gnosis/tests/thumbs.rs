@@ -1,15 +1,15 @@
 // GNOSIS image thumbnails against the freedesktop thumbnail spec: MD5 by RFC
 // 1321's vectors, the URI escaped the way GLib escapes it and named by the
 // spec's own example, a thumbnail written with its text chunks and reused
-// while current, remade when the image changes, a broken file remembered,
-// and the worker thread answering through its eventfd.
+// while current, remade when the image changes, a broken file remembered
+// and a thumbnail fitted into the square a view draws it in.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gnosis::thumbs::{self, md5_hex, thumbnail, uri, Worker};
+use gnosis::thumbs::{self, md5_hex, thumbnail, uri};
 
 #[test]
 fn md5_matches_rfc_1321() {
@@ -125,18 +125,36 @@ fn a_broken_image_is_remembered_until_it_changes() {
     assert!(thumbnail(&broken, &root).is_some());
 }
 
-#[test]
-fn the_worker_answers_through_its_eventfd() {
-    let dir = tempfile::tempdir().unwrap();
-    let photo = dir.path().join("p.png");
-    save(&photo, 256, 256);
-    let worker = Worker::start(dir.path().join("thumbnails")).unwrap();
-    worker.ask(photo.clone());
+// A pixel of a picture: Its cover and its colour, as Cairo keeps them.
+fn pixel(picture: &thumbs::Picture, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let at = ((y * picture.side + x) * 4) as usize;
+    let word = u32::from_ne_bytes(picture.argb[at..at + 4].try_into().unwrap());
+    ((word >> 24) as u8, (word >> 16) as u8, (word >> 8) as u8, word as u8)
+}
 
-    let mut pfd = libc::pollfd { fd: worker.fd(), events: libc::POLLIN, revents: 0 };
-    assert_eq!(unsafe { libc::poll(&mut pfd, 1, 5000) }, 1, "the eventfd never woke");
-    let done = worker.take();
-    assert_eq!(done.len(), 1);
-    assert_eq!(done[0].0, photo);
-    assert_eq!(done[0].1.as_ref().map(|t| (t.width, t.height)), Some((128, 128)));
+#[test]
+fn a_picture_fits_the_square_it_is_drawn_in() {
+    // A wide image is shrunk to the square's width, its shape kept, in the
+    // square's middle, and the rest is clear.
+    let wide = thumbs::Thumb { width: 40, height: 20, rgba: [200, 40, 40, 255].repeat(800) };
+    let picture = thumbs::picture(wide, 16).expect("a picture");
+    assert_eq!((picture.side, picture.argb.len()), (16, 16 * 16 * 4));
+    for (x, y) in [(8, 8), (0, 4), (15, 11)] {
+        assert_eq!(pixel(&picture, x, y), (255, 200, 40, 40), "({x}, {y})");
+    }
+    for (x, y) in [(8, 3), (8, 12), (0, 0)] {
+        assert_eq!(pixel(&picture, x, y), (0, 0, 0, 0), "({x}, {y})");
+    }
+    // A small one keeps its size, what is half clear multiplied by its
+    // cover as Cairo keeps it.
+    let small = thumbs::Thumb { width: 4, height: 2, rgba: [200, 100, 0, 128].repeat(8) };
+    let picture = thumbs::picture(small, 16).unwrap();
+    for (x, y) in [(6, 7), (9, 8)] {
+        assert_eq!(pixel(&picture, x, y), (128, 100, 50, 0), "({x}, {y})");
+    }
+    for (x, y) in [(5, 7), (10, 7), (6, 6), (6, 9)] {
+        assert_eq!(pixel(&picture, x, y), (0, 0, 0, 0), "({x}, {y})");
+    }
+    // An image of no pixels is none.
+    assert!(thumbs::picture(thumbs::Thumb { width: 0, height: 0, rgba: Vec::new() }, 16).is_none());
 }

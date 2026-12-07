@@ -7,15 +7,8 @@
 // surfaces, bar glyphs).
 //
 // What's here: pure Cairo + Pango primitives that are blit-target-
-// agnostic. Both the X11 implementation (XPutImage from a Cairo
-// surface into an XImage) and the Wayland implementation (Cairo
-// surface uploaded to a wl_shm buffer or a GL texture) consume them
-// unchanged.
-//
-// What's *not* here: protocol-specific I/O. X11's get_image-based
-// capture lives in `demiurge-x11`'s torrentius module; the Wayland
-// equivalent (zwlr_screencopy or session-lock screenshot mechanisms)
-// lands in `demiurge-wl` when those features are added.
+// agnostic; the Wayland programs upload the Cairo surfaces they draw to a
+// wl_shm buffer or a GL texture.
 
 // Colors for a framed panel. RGB triples in [0.0, 1.0].
 // Used by GORDIAN KNOT's lock screen, not by the bar.
@@ -121,6 +114,17 @@ pub fn new_surface(w: i32, h: i32) -> Result<(cairo::ImageSurface, cairo::Contex
     Ok((surface, cr))
 }
 
+// The path of a rectangle with its corners rounded to radius `r`.
+pub fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+    cr.arc(x + r, y + h - r, r, FRAC_PI_2, PI);
+    cr.arc(x + r, y + r, r, PI, 3.0 * FRAC_PI_2);
+    cr.close_path();
+}
+
 // Write any Cairo surface to a PNG path, creating parent dirs.
 pub fn surface_to_png(surface: &cairo::ImageSurface, path: &std::path::Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -146,11 +150,3 @@ pub fn parse_hex(color: &str) -> (f64, f64, f64) {
     (r, g, b)
 }
 
-// Parse "#RRGGBB" into the 0xRRGGBB packed value. X11 takes this as
-// background_pixel; Wayland takes it (with 0xFF000000 OR'd in for
-// alpha) as the RGB channels of an ARGB32 wl_shm buffer. Same bit
-// layout in both cases.
-pub fn hex_to_pixel(color: &str) -> u32 {
-    let s = color.trim_start_matches('#');
-    u32::from_str_radix(s, 16).unwrap_or(0)
-}

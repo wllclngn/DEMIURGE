@@ -1,4 +1,4 @@
-// MEDUSA's command line, the same on both stacks:
+// MEDUSA's command line:
 //   medusa            interactive region capture (default; == `gui`)
 //   medusa gui        same
 //   medusa full       capture the whole screen, no overlay

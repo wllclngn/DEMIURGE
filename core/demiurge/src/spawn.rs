@@ -1,11 +1,13 @@
-// Starting the session's programs, for both stacks: posix_spawnp, with
-// `sh -c` only for a command that needs a shell, the child's signal mask
+// Starting the session's programs: posix_spawnp, with `sh -c` only for a
+// command that needs a shell, the child's signal mask
 // cleared and its stdin closed. Every child is tracked until it is reaped,
 // so quitting sends SIGTERM to what is still running instead of leaving
-// terminals and daemons behind.
+// terminals and daemons behind. A child holds none of the parent's
+// descriptors but its output, and the one it is started holding.
 
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
@@ -52,17 +54,6 @@ pub fn quit_children() {
     }
 }
 
-/// Reap every child that has exited, started here or not.
-pub fn reap_any() {
-    loop {
-        let pid = unsafe { libc::waitpid(-1, ptr::null_mut(), libc::WNOHANG) };
-        if pid <= 0 {
-            break;
-        }
-        forget(pid);
-    }
-}
-
 /// Reap the children started here that have exited, leaving any other
 /// child to whoever started it.
 pub fn reap_tracked() {
@@ -74,7 +65,7 @@ pub fn reap_tracked() {
 }
 
 // Build a posix_spawnattr that resets the child's signal mask to empty.
-// Both stacks block their quit signals for a signalfd; without this reset,
+// The compositor blocks its quit signals for a signalfd; without this reset,
 // children would inherit the block and ignore the SIGTERM they are sent at
 // quit.
 unsafe fn make_attr() -> libc::posix_spawnattr_t {
@@ -101,23 +92,41 @@ pub fn needs_shell(cmd: &str) -> bool {
     ))
 }
 
-/// Start `cmd` with the parent's environment. Its pid, once started.
-/// PATH with this binary's own directory first: Each stack's binaries live in
+/// PATH with this binary's own directory first: DEMIURGE's binaries live in
 /// a directory of their own, and the session's children (the lock, MEDUSA,
-/// the rest) must find that stack's before any other.
+/// the rest) must find them there before any other.
 pub fn path_with_own_dir() -> Option<std::ffi::OsString> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path))).ok()
 }
 
-pub fn spawn(cmd: &str) -> Option<libc::pid_t> {
-    spawn_with(cmd, &[])
+// `name`, which holds no slash, as it is found down `path`: The first
+// directory holding it as a file the caller may execute.
+fn find_in(path: &str, name: &CString) -> Option<CString> {
+    std::env::split_paths(path).find_map(|dir| {
+        let file = dir.join(OsStr::from_bytes(name.as_bytes()));
+        let c = CString::new(file.as_os_str().as_bytes()).ok()?;
+        (file.is_file() && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0).then_some(c)
+    })
 }
 
 /// Start `cmd` with the parent's environment, `env` set over it. Its pid,
-/// once started.
+/// once started. A PATH in `env` is also where the command is looked for:
+/// posix_spawnp searches the caller's own PATH, whatever the child is
+/// given.
 pub fn spawn_with(cmd: &str, env: &[(&str, String)]) -> Option<libc::pid_t> {
+    start(cmd, env, None)
+}
+
+/// `spawn_with`, the child holding `held` too, a descriptor of the parent's
+/// under the same number: A connection made for that child alone, which no
+/// other child inherits while it is close-on-exec in the parent.
+pub fn spawn_holding(cmd: &str, env: &[(&str, String)], held: RawFd) -> Option<libc::pid_t> {
+    start(cmd, env, Some(held))
+}
+
+fn start(cmd: &str, env: &[(&str, String)], held: Option<RawFd>) -> Option<libc::pid_t> {
     let args: Vec<CString> = if needs_shell(cmd) {
         ["sh", "-c", cmd].iter().filter_map(|a| CString::new(*a).ok()).collect()
     } else {
@@ -126,6 +135,17 @@ pub fn spawn_with(cmd: &str, env: &[(&str, String)]) -> Option<libc::pid_t> {
     if args.is_empty() || (needs_shell(cmd) && args.len() != 3) {
         return None;
     }
+    let found = match env.iter().find(|(key, _)| *key == "PATH") {
+        Some((_, path)) if !args[0].as_bytes().contains(&b'/') => match find_in(path, &args[0]) {
+            Some(file) => Some(file),
+            None => {
+                eprintln!("[demiurge] spawn '{}' failed: not found in the PATH it is given", cmd);
+                return None;
+            }
+        },
+        _ => None,
+    };
+    let file = found.as_ref().unwrap_or(&args[0]);
     let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
     argv.push(ptr::null());
     let overridden = environment(env);
@@ -137,10 +157,15 @@ pub fn spawn_with(cmd: &str, env: &[(&str, String)]) -> Option<libc::pid_t> {
         let mut file_actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
         libc::posix_spawn_file_actions_init(&mut file_actions);
         libc::posix_spawn_file_actions_addclose(&mut file_actions, 0);
+        if let Some(fd) = held {
+            // A descriptor duplicated onto itself loses its close-on-exec
+            // flag in the child, and stays the parent's as it was.
+            libc::posix_spawn_file_actions_adddup2(&mut file_actions, fd, fd);
+        }
         let mut attr = make_attr();
         let ret = libc::posix_spawnp(
             &mut pid,
-            args[0].as_ptr(),
+            file.as_ptr(),
             &file_actions,
             &attr,
             argv.as_ptr() as *const *mut libc::c_char,

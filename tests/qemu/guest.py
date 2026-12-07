@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-QEMU guest for the DEMIURGE tests that must never run on the host: anything
-that grabs input, takes a VT, runs PAM, runs setuid or installs a sandbox
-(the GORDIAN KNOT suite), and demiurge-wl on a real screen (the Wayland
-suite, tests/qemu/wayland_suite.py). A failure in here strands a throwaway
-VM, never the host session.
+QEMU guest for DEMIURGE's tests, none of which run on the host
+(tests/suite.py runs them all): The cargo targets
+(tests/qemu/cargo_suite.py), anything that grabs input, takes a VT, runs
+PAM, runs setuid or installs a sandbox (the GORDIAN KNOT suite), and
+demiurge on a real screen (tests/qemu/demiurge_suite.py).
+A failure in here strands a throwaway VM, never the host session.
 
 Disk layers, all under ~/.cache/demiurge-qemu/:
   Arch-Linux-x86_64-cloudimg.qcow2  the official Arch cloud image,
@@ -21,17 +22,22 @@ to the guest at 10.0.2.2.
 Usage:
   tests/qemu/guest.py fetch       download + verify the cloud image
   tests/qemu/guest.py provision   build provisioned.qcow2 (once)
-  tests/qemu/guest.py test [-k NAME]
-                                  build, push, run tests/qemu/gk_suite.py
+  tests/qemu/guest.py test [-k NAME] [--montauk ARGS --montauk-out FILE]
+                                  build, push, run tests/qemu/gk_suite.py;
+                                  --montauk traces the run inside the guest
+                                  with the host's montauk, ARGS its own, and
+                                  writes its trace to FILE
   tests/qemu/guest.py shell       fresh run overlay + an interactive ssh
 """
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import http.server
 import json
 import os
+import shlex
 import shutil
 import socket
 import struct
@@ -59,28 +65,36 @@ GPU_ID = "gpu"
 REPO = Path(__file__).resolve().parents[2]
 BUILD_DIR = Path("/tmp/demiurge-build")
 SUITE = Path(__file__).resolve().parent / "gk_suite.py"
+GUEST_TRACE = "/tmp/montauk.trace"
 
 GUEST_USER = "arch"
 TEST_USER = "gk"
 TEST_PASSWORD = "knot-test-pw"
 PACKAGES = [
     "python", "pango", "cairo", "libxkbcommon", "ttf-dejavu",
-    "xorg-server-xvfb", "xorg-xauth",
+    # GNOSIS draws the icon theme's SVGs through it.
+    "librsvg",
     # logind refuses a non-root sleep inhibitor without polkit, as on any
     # desktop that has it; the cloud image ships without.
     "polkit",
-    # demiurge-wl-tty: GBM and EGL on virtio-gpu, the keyboard and mouse,
+    # demiurge: GBM and EGL on virtio-gpu, the keyboard and mouse,
     # a seat it can take from an ssh session, and XWayland for its X11
     # clients.
     "mesa", "libinput", "seatd", "xorg-xwayland",
-    # quark's research runtime, run in demiurge-wl-tty: Its PipeWire audio
+    # quark's research runtime, run in demiurge: Its PipeWire audio
     # and, when built with Khronos's registry, its Vulkan loader.
     "libpipewire", "vulkan-icd-loader",
     # The clipboard from each side of XWayland's bridge.
     "xclip", "wl-clipboard",
     # The greeter: greetd starts gordian_knot --login inside cage, which
-    # starts either stack's session, the X11 one through startx.
-    "greetd", "cage", "xorg-server", "xorg-xinit",
+    # starts the session.
+    "greetd", "cage",
+    # The cargo targets: GNOSIS's collation suite is Perl, its drive tests
+    # start a bus of their own, demiurge's protocol tests nest its test
+    # window in a headless X server through winit's X11 backend, which
+    # loads the X libraries named, and the bar, the menus and GNOSIS's
+    # window are measured in the default config's font, Noto Sans.
+    "perl", "dbus", "xorg-server-xvfb", "libxcursor", "libxi", "libxkbcommon-x11", "noto-fonts",
 ]
 
 MEMORY = "4096"
@@ -304,14 +318,17 @@ class Vnc:
 
 class Guest:
     """`gpu` is "std" (the GORDIAN KNOT suite's framebuffer console) or
-    "virtio" (virtio-gpu with two heads, for demiurge-wl-tty); `qmp`
+    "virtio" (virtio-gpu with two heads, for demiurge); `qmp`
     opens the machine protocol as self.qmp, and with virtio-gpu QEMU's
-    VNC server as self.vnc."""
+    VNC server as self.vnc. `shares` are host directories the guest
+    mounts read-only over 9p, each at its own path."""
 
-    def __init__(self, disk: Path, seed: SeedServer | None = None, gpu: str = "std", qmp: bool = False):
+    def __init__(self, disk: Path, seed: SeedServer | None = None, gpu: str = "std", qmp: bool = False,
+                 shares: tuple[Path, ...] = ()):
         self.disk = disk
         self.seed = seed
         self.gpu = gpu
+        self.shares = shares
         self.port = free_port()
         self.proc: subprocess.Popen | None = None
         self.qmp: Qmp | None = None
@@ -349,8 +366,19 @@ class Guest:
                         "-vnc", f"unix:{VNC1_SOCKET},id=head1,display={GPU_ID},head=1"]
         if self.seed:
             cmd += ["-smbios", f"type=1,serial=ds=nocloud;s=http://10.0.2.2:{self.seed.port}/"]
+        for i, share in enumerate(self.shares):
+            # QEMU's option parser takes a doubled comma for one in a value.
+            path = str(share).replace(",", ",,")
+            cmd += ["-fsdev", f"local,id=share{i},path={path},security_model=none,readonly=on",
+                    "-device", f"virtio-9p-pci,fsdev=share{i},mount_tag=share{i}"]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
         self.wait_ssh()
+        for i, share in enumerate(self.shares):
+            # Read-only and unchanging for the guest's life, so its cache
+            # never goes stale.
+            path = shlex.quote(str(share))
+            self.ssh(f"sudo mkdir -p {path} && sudo mount -t 9p"
+                     f" -o trans=virtio,version=9p2000.L,ro,cache=loose,msize=524288 share{i} {path}")
         if self.qmp_wanted:
             self.qmp = Qmp(QMP_SOCKET)
             if self.gpu == "virtio":
@@ -378,11 +406,16 @@ class Guest:
         return subprocess.run(self.ssh_base() + [command], check=check, timeout=timeout,
                               text=True, capture_output=capture)
 
-    def push(self, local: Path, remote: str) -> None:
+    def scp(self, source: str, target: str) -> None:
         subprocess.run(["scp", "-q", "-i", str(KEY), "-P", str(self.port),
                         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                        "-o", "LogLevel=ERROR", "-o", "BatchMode=yes",
-                        str(local), f"{GUEST_USER}@127.0.0.1:{remote}"], check=True)
+                        "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", source, target], check=True)
+
+    def push(self, local: Path, remote: str) -> None:
+        self.scp(str(local), f"{GUEST_USER}@127.0.0.1:{remote}")
+
+    def pull(self, remote: str, local: Path) -> None:
+        self.scp(f"{GUEST_USER}@127.0.0.1:{remote}", str(local))
 
     def wait_ssh(self) -> None:
         deadline = time.monotonic() + BOOT_TIMEOUT
@@ -395,6 +428,58 @@ class Guest:
                 return
             time.sleep(2)
         die(f"guest never answered ssh within {BOOT_TIMEOUT}s; see {SERIAL_LOG}")
+
+
+def add_montauk_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--montauk", metavar="ARGS",
+                   help="trace the run inside the guest with the host's montauk, ARGS its own "
+                        "(--montauk='--trace gordian_knot --trace-syscall-set')")
+    p.add_argument("--montauk-out", metavar="FILE", type=Path, help="where --montauk's trace is written")
+
+
+@contextlib.contextmanager
+def montauk(g: Guest, args: str | None, out: Path | None):
+    """The host's montauk tracing inside the guest for the length of the
+    block, ARGS its own: Run as root over an ssh session of its own, the
+    block entered once its probes are attached, stopped with SIGINT, on
+    which it writes out what it still holds, and its trace pulled back to
+    OUT, its log beside it in OUT.log. Without ARGS the block runs
+    untraced."""
+    if bool(args) != bool(out):
+        die("--montauk and --montauk-out go together")
+    if not args:
+        yield
+        return
+    binary = shutil.which("montauk")
+    if not binary:
+        die("montauk not found")
+    g.push(Path(binary), "/tmp/montauk")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    trace_log = out.with_name(out.name + ".log")
+    command = f"echo $$; exec /tmp/montauk {args} --trace-out {GUEST_TRACE}"
+    with trace_log.open("w") as sink:
+        proc = subprocess.Popen(g.ssh_base() + ["sudo -n sh -c " + shlex.quote(command)],
+                                stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT)
+    deadline = time.monotonic() + 60
+    while "eBPF trace attached" not in trace_log.read_text(errors="replace"):
+        if proc.poll() is not None or time.monotonic() > deadline:
+            proc.kill()
+            die(f"montauk never attached in the guest; see {trace_log}")
+        time.sleep(0.5)
+    pid = int(trace_log.read_text(errors="replace").split()[0])
+    log("INFO", f"montauk tracing in the guest: {args}")
+    try:
+        yield
+    finally:
+        g.ssh(f"sudo -n kill -INT {pid}", check=False)
+        try:
+            proc.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            die(f"montauk did not stop within 180 s of its SIGINT; see {trace_log}")
+        g.ssh(f"sudo -n chmod a+r {GUEST_TRACE}")
+        g.pull(GUEST_TRACE, out)
+        log("INFO", f"wrote {out}")
 
 
 def provision() -> None:
@@ -423,12 +508,12 @@ def provision() -> None:
 
 def build() -> tuple[Path, Path]:
     env = dict(os.environ, CARGO_TARGET_DIR=str(BUILD_DIR))
-    subprocess.run(["cargo", "build", "--release", "-p", "gordian_knot-x11", "--bin", "gordian_knot",
+    subprocess.run(["cargo", "build", "--release", "-p", "gordian_knot", "--bin", "gordian_knot",
                     "--example", "gk_probe"], cwd=REPO, env=env, check=True)
     return BUILD_DIR / "release" / "gordian_knot", BUILD_DIR / "release" / "examples" / "gk_probe"
 
 
-def run_tests(selector: str | None) -> int:
+def run_tests(selector: str | None, trace: str | None, trace_out: Path | None) -> int:
     if not PROVISIONED.exists():
         die("no provisioned image; run: tests/qemu/guest.py provision")
     locker, probe = build()
@@ -440,8 +525,9 @@ def run_tests(selector: str | None) -> int:
         g.ssh("sudo install -o root -g root -m 4755 /tmp/gordian_knot /usr/local/bin/gordian_knot"
               " && sudo install -m 0755 /tmp/gk-probe /usr/local/bin/gk-probe")
         args = f" -k {selector}" if selector else ""
-        r = g.ssh(f"sudo python3 /tmp/gk_suite.py --user {TEST_USER} --password {TEST_PASSWORD}{args}",
-                  check=False)
+        with montauk(g, trace, trace_out):
+            r = g.ssh(f"sudo python3 /tmp/gk_suite.py --user {TEST_USER} --password {TEST_PASSWORD}{args}",
+                      check=False)
         return r.returncode
 
 
@@ -460,13 +546,14 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["fetch", "provision", "test", "shell"])
     p.add_argument("-k", metavar="NAME", help="run only tests whose name contains NAME")
+    add_montauk_arguments(p)
     a = p.parse_args()
     if a.command == "fetch":
         fetch()
     elif a.command == "provision":
         provision()
     elif a.command == "test":
-        sys.exit(run_tests(a.k))
+        sys.exit(run_tests(a.k, a.montauk, a.montauk_out))
     else:
         shell()
 

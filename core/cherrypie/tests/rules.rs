@@ -42,7 +42,7 @@ fn title_regex_match() {
     let cfg = make_config(r#"
         [[rule]]
         title = ".*GIMP.*"
-        pin = true
+        focus = true
     "#);
     let compiled = rules::compile(&cfg).unwrap();
 
@@ -55,7 +55,7 @@ fn case_insensitive_regex() {
     let cfg = make_config(r#"
         [[rule]]
         title = "(?i)gimp"
-        pin = true
+        focus = true
     "#);
     let compiled = rules::compile(&cfg).unwrap();
 
@@ -85,7 +85,7 @@ fn process_match() {
     let cfg = make_config(r#"
         [[rule]]
         process = "montauk"
-        maximize = true
+        fullscreen = true
     "#);
     let compiled = rules::compile(&cfg).unwrap();
 
@@ -226,16 +226,9 @@ fn all_actions_preserved() {
         [[rule]]
         class = "test"
         workspace = 5
-        maximize = true
         fullscreen = true
-        pin = true
-        minimize = false
-        shade = true
         above = true
-        below = false
-        decorate = false
         focus = true
-        opacity = 0.75
         position = [10, 20]
         size = [640, 480]
     "#);
@@ -243,16 +236,9 @@ fn all_actions_preserved() {
     let r = &compiled[0];
 
     assert_eq!(r.workspace, Some(cherrypie::api::Tag::Index(5)));
-    assert_eq!(r.maximize, Some(true));
     assert_eq!(r.fullscreen, Some(true));
-    assert_eq!(r.pin, Some(true));
-    assert_eq!(r.minimize, Some(false));
-    assert_eq!(r.shade, Some(true));
     assert_eq!(r.above, Some(true));
-    assert_eq!(r.below, Some(false));
-    assert_eq!(r.decorate, Some(false));
     assert_eq!(r.focus, Some(true));
-    assert_eq!(r.opacity, Some(0.75));
 }
 
 // POSITION COMPILATION

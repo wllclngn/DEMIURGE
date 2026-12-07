@@ -1,877 +1,378 @@
 # DEMIURGE
 
-A Linux desktop in Rust, on two stacks: An X11 window manager, a drop-in
-replacement for AwesomeWM, and a Wayland compositor, each with a binary of
-its own for every component of the desktop. X11 is frozen and stays on
-offer, as solid as it is. The Wayland stack carries the same desktop,
-implemented in Wayland rather than borrowed through XWayland, which it
-keeps only for X11 applications.
+DEMIURGE is a Wayland compositor for Linux desktop written as one Rust workspace: The login and lock screen, a screenshot annotator, a file manager, a color-temperature daemon and a window-policy daemon, configured by TOML and tested end to end in QEMU guests. The compositor is built on smithay and renders through GLES2. It drives the screen through DRM, libseat, udev and libinput, manages XWayland's windows as it does Wayland's, supersamples any monitor through a Lanczos-3 downscale and sends a fullscreen window's buffer to the screen with no copy. The lock is a setuid binary split into a holder that never draws and sandboxed renderers that never see a key. The file manager draws from immutable snapshots of a back end that never waits on a disk, and orders names through montauk's sublimation by a collation table held to Perl's Unicode::Collate.
 
-Target: rustc 1.85+ (Rust 2024 edition). Linux only.
+X11 was supported through v0.9.0, the last release with DEMIURGE's X11 window manager and the X11 builds of GORDIAN KNOT, ABRAXAS, cherrypie and MEDUSA, and will not be updated beyond it. From v0.10.0 DEMIURGE is a Wayland desktop, and X11 applications run under XWayland.
+
+[CONFIG.md](CONFIG.md) documents every key of every config file. Every measured figure here comes from a montauk capture or the test suite's own log.
+
+## Screenshots
+
+### The Desktop
+![Desktop](assets/medusa-2026-12-06_16-18-53.png)
+
+DEMIURGE on a 2560 by 1440 monitor, taken with MEDUSA. The bar holds Tux, the tags X, Y and Z, the one in view on its rounded square, the focused window's title and the clock. Below it montauk runs in a floating window under DEMIURGE's title bar, its close, minimize and zoom lights at the left.
 
 ## Components
 
-DEMIURGE is one Cargo workspace, laid out by stack:
+| Component | Invocation | Role |
+|---|---|---|
+| **DEMIURGE** | `demiurge`; `demiurge-window` for a test window | The compositor: Tags on every monitor under a bar of its own, floating, tiled and monocle layouts, title bars, Alt+Tab, a run prompt, notifications, the system menu, the idle lock, supersampling and X11 applications through XWayland. |
+| **GORDIAN KNOT** | `gordian_knot` | The screen lock and the login screen: The session lock under DEMIURGE, a VT lock of its own and a greetd greeter inside cage. Setuid root, with PAM through inline FFI and sandboxed renderers. Replaces lightdm and lightdm-gtk-greeter. |
+| **MEDUSA** | `medusa` | Screenshots: The desktop frozen to select from, nine annotation tools, then a copy, a PNG or a pin on the screen. Modeled on flameshot. |
+| **GNOSIS** | `gnosis` | The file manager: Windows 10's File Explorer in what it does and macOS in how it looks, with places and drives, a details list, the icon theme's icons, thumbnails, drag and drop, the system clipboard and file operations that land whole or not at all. Replaces pcmanfm. |
+| **ABRAXAS** | `abraxas` | Color temperature by the sun: The solar grayline computed offline, sigmoid transitions and gamma through wlr-gamma-control, on a single-threaded io_uring loop. Replaces redshift. |
+| **cherrypie** | `cherrypie` | Window policy: TOML rules matching windows by regex give each new window its tag, monitor, place and size; rules are learned for new classes, and windows are remembered where they were left. Replaces devilspie and devilspie2. |
 
-- `core/` holds what both stacks build on: `core/demiurge` (the config,
-  the layout, the bar's painter, the spawner, the clock, the session and
-  `torrentius`, the Cairo + Pango primitives every component draws with)
-  and each component's crate, everything of it that is not one stack's.
-- `x11/` holds the window manager, the X11 binary of each component and
-  `x11/client`, what those binaries share (the X keymap, screen capture).
-- `wayland/` holds the compositor (`wayland/demiurge`, with its `screen`
-  and `window` backends), the Wayland binary of each component and
-  `wayland/client`, what those share (the keyboard through xkbcommon with
-  key repeat, drawing into `wl_shm`, the event loop, screen capture).
-  Nothing under `wayland/` but the compositor speaks X11, and it only to
-  XWayland's clients.
+Each component is a library in `core/` with its binary over it in `crates/`. ABRAXAS and cherrypie were projects of their own before they joined the workspace, and every crate now carries the workspace's version.
 
-| Component | Role |
+## DEMIURGE: The Compositor
+
+DEMIURGE is built on smithay and runs on its calloop event loop. On the real screen it takes the seat through libseat, finds the GPU and its monitors through udev, lights the monitors through DRM and reads input through libinput; `demiurge-window` runs the same compositor in a window of another session for testing. What it draws itself (the bar, the title bars and the menus) goes through torrentius, the Cairo and Pango drawing core DEMIURGE's programs share.
+
+### Tags, Windows and Monitors
+
+Each monitor shows one tag, and a tag shows on one monitor at a time: Viewing a tag another monitor shows swaps the two. Each tag keeps its own layout, floating, tiled or monocle, and in any of them a dialog, a transient window or a window of one fixed size floats. The monitor under the pointer is the focused one: A tag switch shows there, and a new window opens on its tag unless cherrypie places it elsewhere.
+
+A floating window can carry a title bar with macOS's three lights, grey while the window is unfocused: Close, minimize and zoom. A minimized window keeps its tag but leaves the tiles, the screen and Alt+Tab until the tag menu brings it back, and a zoomed one fills the work area below the bar until it is given back its own place. A tiled window is told it is tiled on all four edges, so a client that draws its own shadow and rounded corners drops them and fills its tile. Clicking the tag in view, or pressing its key again, opens the tag menu, which lists the tag's windows with their icons, the minimized ones marked. A window that asks for attention while out of view marks its tag urgent until it is focused.
+
+udev reports monitors as they are plugged and pulled. A new monitor is lit to the right of the others and takes a tag no monitor shows; one that goes takes its layer surfaces and its gamma control with it. Each monitor is lit at its configured mode or the one its EDID prefers, at the highest progressive refresh rate offered at that size, so a 240 Hz panel whose EDID prefers 60 Hz runs at 240. It keeps that mode while the modes it offers stay the same. When they change, as when an LG DualUp leaves picture-by-picture or one monitor is swapped for another, a monitor with no configured mode moves to the one it prefers now. A game that sets a mode through RandR has it emulated by XWayland, its surface scaled through a viewport while the monitor keeps its mode, so nothing a game does or fails to undo changes the desktop's.
+
+### Alt+Tab
+
+DEMIURGE keeps every window in a most-recently-used ring. Alt+Tab walks the windows of the tag in view, most recently used first, and its global form walks those of every tag, bringing each one's tag into view as it reaches it. The candidates are taken at the first press, minimized windows left out. Each is focused as the cycle reaches it while the ring stays as it was, and letting go of the modifier moves the chosen window to the ring's front. An optional preview shows the candidates on the focused monitor while the cycle lasts: Each window's surfaces rendered small into a texture of its own, its title under it and the chosen one framed.
+
+### The Bar and Its Menus
+
+Each monitor has a bar: Tux, the tags, the run prompt, the focused window's title and the clock. The bar's painter keeps those five regions apart, draws one again only when what it shows changed and uploads only what it drew. The clock ticks on each second of the wall clock and is drawn only when the time it shows changes, so a tick redraws nothing but the clock's region, which is never wider than 400 px.
+
+Tux opens the system menu, which holds the rows macOS keeps under its apple: About DEMIURGE, Settings…, Force Quit, Sleep, Restart…, Shut Down…, Lock Screen and Log Out…. Settings… opens the config in an editor, Restart…, Shut Down… and Log Out… ask first, Force Quit kills the focused window's process, Sleep locks the session before the machine sleeps and each row shows the keys bound to its action. The clock opens a calendar of the month, and the run prompt completes from the executables on `PATH`. The menus are drawn as macOS drew its menus before it blurred them: An opaque panel with rounded corners, a hairline edge and a soft shadow under it, rows with room in them, a line between their groups and the chosen row on a rounded bar of the accent.
+
+The volume, brightness and media keys run wpctl, brightnessctl and playerctl on a thread off the compositor's loop, and the bar shows what they set in place of the focused window's title for 1.5 seconds, as `NOTIFICATION: System Volume, 50%.`
+
+### Rendering
+
+**Dynamic Super Resolution (DSR):** A monitor given a multiplier above 1 has its windows drawn into an offscreen texture of its size times the multiplier, then downscaled to the panel through a separable Lanczos-3 filter, one axis a pass. The filter can instead take one rendered pixel for each of the panel's, and a GPU that refuses the shader gets a bilinear downscale. Every surface is told to render at the multiplier of the monitor showing it, through `wl_surface`'s preferred buffer scale and fractional-scale's preferred scale, so a client that follows hands in a buffer at the rendered size. The bar is drawn after the pass at the panel's own size and stays crisp, and a monitor at 1 runs no pass at all.
+
+**Scanout:** A fullscreen window's buffer goes to the monitor's primary plane as it is, with no copy, wherever the GPU can scan it out. The window is told the primary plane's formats through linux-dmabuf's feedback, so it can allocate a buffer the plane takes, and the suite checks the result on virtio-gpu: The frame is presented zero-copy and fills the screen.
+
+**Color:** smithay carries no color-management protocol, so DEMIURGE serves wp-color-management-v1 itself: A client says what its pixels mean, and each output answers with its monitor's color volume from its EDID. A fullscreen surface in PQ over BT.2020 whose buffer is scanned out directly puts an HDR10 monitor in HDR10: DEMIURGE puts the surface's metadata, the BT.2020 colorspace and, where the driver has it, 10 bits per channel on the connector between flips.
+
+### X11 Applications
+
+DEMIURGE starts XWayland with itself and manages its windows through smithay's X11 window manager, so an X11 window tiles, stacks, focuses and goes fullscreen as a Wayland one does, and every program the session starts gets `DISPLAY`. A connection of DEMIURGE's own to XWayland reads what smithay's window manager does not, the state a window sets on itself before it maps (how a game asks to start fullscreen) and its icon, and writes the extents of the title bar a window stands under. DEMIURGE serves XSETTINGS on XWayland, so X11 GTK and Qt applications follow the desktop's theme, icon theme, cursor, font and DPI. The clipboard and the PRIMARY selection are bridged both ways: Text selected in an X11 window pastes with the middle button into a Wayland one, and the reverse.
+
+Dialogs, transient windows, popups and windows of one fixed size float, centered on their monitor. A window that asks for exactly its monitor's size is made fullscreen there, as a game is that opens small and grows to the screen, and leaves fullscreen when it asks for another size. A window that asks to come forward (`_NET_ACTIVE_WINDOW`) takes the keyboard when it is in view and marks its tag urgent when it is not. A client that never set `WM_DELETE_WINDOW` is cut off from the server when its window is closed, since destroying the window under it would leave it running with none.
+
+Steam Input reads the focused game from XWayland's input focus, which a Wayland window never holds, so a Steam game's Wayland window would leave the controller on Steam's desktop layout. While such a window holds the keyboard, DEMIURGE runs a helper of its own binary, started with the game's Steam IDs, which holds X input focus with an off-screen window, so Steam gives the controller to the game.
+
+### Wayland Protocols
+
+| Protocols | What DEMIURGE does with them |
 |---|---|
-| DEMIURGE | The window manager: TOML config with inotify hot-reload, tags per monitor, a bar per monitor, title bars, minimize and the tag menu, zoom, Alt+Tab, the run prompt, the idle lock. On Wayland, `demiurge-wl-tty` runs on the real screen from a VT (libseat, udev, DRM, libinput) and `demiurge-wl` is the same compositor in a test window. |
-| GORDIAN KNOT | Screen locker, idle and lock-before-suspend daemon, and greetd greeter. Setuid-root, with a seccomp-bpf + landlock sandboxed renderer and PAM through inline FFI. |
-| MEDUSA | Screenshot capture and annotation (arrow, rectangle, ellipse, line, marker, pencil, text, blur, numbered steps), pin-to-screen and a clipboard holder of its own. Replaces flameshot. |
-| GNOSIS | Keyboard-first file manager: Directory view, folder previews, image thumbnails (the freedesktop cache, shared with other apps), a sidebar of bookmarks and drives (`s`; udisks2 mount on Enter, unmount on `u`), type-to-filter, bookmarks, yank / paste / XDG trash. Replaces pcmanfm. |
-| ABRAXAS | Color-temperature daemon: The solar grayline (Jean Meeus's algorithms) with sigmoid transitions and NOAA cloud cover, its gamma set through RandR on X11 and wlr-gamma-control on Wayland, on an io_uring event loop. Replaces redshift. |
-| cherrypie | Window policy: TOML rules and regex over class, title, role, process and type, learned rules and window memory. Each window manager asks it over a socket where every new window goes. Replaces devilspie. |
+| `wl_compositor`, `wl_seat`, `wl_output`, `wl_shm`, linux-dmabuf, linux-drm-syncobj | Surfaces and their buffers, in shared memory or on the GPU, with explicit synchronization |
+| xdg-shell, xdg-decoration, xdg-activation, xdg-toplevel-icon | Windows and popups, who draws a window's title bar, focus requests and urgency, a window's own icon |
+| wlr-layer-shell | Surfaces on the background, bottom, top and overlay layers: MEDUSA's overlay and its pins |
+| ext-session-lock | GORDIAN KNOT's lock, offered only on its locker's own connection |
+| ext-image-capture-source, ext-image-copy-capture | Copies of a monitor's frame, as MEDUSA freezes the desktop; none while the session is locked |
+| `wl_data_device`, primary-selection, ext-data-control | The clipboard, drag and drop, middle-button paste and clipboard holders such as MEDUSA's |
+| text-input-v3, input-method-v2 | Input methods such as fcitx5, their candidate popups under the text cursor |
+| pointer-constraints, relative-pointer, cursor-shape | A game's locked pointer and raw motion; cursors asked for by name |
+| viewporter, fractional-scale | Scaled surfaces: A game's emulated mode and DSR's render scale |
+| presentation-time, fifo, commit-timing | Frame timing and pacing |
+| idle-inhibit | A video or a game holding the screen awake |
+| xwayland-shell | XWayland's surfaces matched to their X11 windows |
+| wlr-gamma-control | ABRAXAS's gamma ramps: One control a monitor, the original ramp restored when it goes |
+| wp-color-management-v1 | Color descriptions and HDR10, served by DEMIURGE itself |
 
-Every binary shares the workspace's version. ABRAXAS and cherrypie were
-independent projects before being absorbed; they keep their own READMEs
-and ship as part of DEMIURGE.
+### The Session
 
-## Build
+Started at the greeter or from a VT, DEMIURGE starts `demiurge.target`, which binds `graphical-session.target` and brings up ABRAXAS and cherrypie as user services; SIGTERM ends the session and the services with it. Started from a VT, it moves its own log into journald (`journalctl -t demiurge`), since nobody reads a console the compositor owns. Every program it starts finds the compositor's own directory first on its `PATH`, so a key bound to `medusa` runs the MEDUSA installed beside it. On the real screen the desktop's theme, cursor and font reach Wayland GTK applications through GSettings as well.
 
-```
-CARGO_TARGET_DIR=/tmp/demiurge-build cargo build --release
-CARGO_TARGET_DIR=/tmp/demiurge-build cargo test
-```
+The session lock belongs to one program. DEMIURGE starts its locker on a connection made for it, handed over as `WAYLAND_SOCKET`, and offers ext-session-lock on that connection alone, so no client on the session's socket can lock the session behind a screen of its own or unlock it. While a lock holds, a second is refused, screen capture gives no frames and every key and press is the lock's; a locker that dies is started again with the session still locked. The idle timer locks the session, blanks the monitors and powers them off in turn, and a window that asks idle-inhibit, as a video or a game does, holds all three off while it is shown. An idle session whose locker did not lock it is locked again every few seconds until one does.
 
-Binaries land in `/tmp/demiurge-build/release/`: The X11 stack's under
-their own names (`demiurge`, `gordian_knot`, `medusa`, `gnosis`,
-`abraxas`, `cherrypie`), the Wayland stack's beside them with a `-wl`
-suffix (`demiurge-wl-tty`, `demiurge-wl`, `gordian_knot-wl`, `medusa-wl`,
-`gnosis-wl`, `abraxas-wl`, `cherrypie-wl`). Installed, each goes into its
-stack's directory under its own name.
+A saved config is applied at once, whether the editor writes the file in place or renames a new one over it. A config that fails to load leaves the running one in place, and the bar says what is wrong.
 
-426 tests pass across 61 test targets, all of them in each crate's
-`tests/` directory. The window manager's integration tests run demiurge
-inside nested Xephyr servers (inside a private Xvfb for the RandR mode
-tests), cherrypie's end-to-end tests run against a headless Xvfb, and
-demiurge-wl's protocol tests run its test window in whatever X server
-`$DISPLAY` names (`xvfb-run` for a headless run).
-
-Everything that needs a real screen, a VT, PAM, setuid or greetd runs in a
-QEMU guest, never on the host: `tests/qemu/guest.py provision` once, then
-`tests/qemu/wayland_suite.py` (demiurge-wl-tty on virtio-gpu, the
-protocol suite, MEDUSA, GNOSIS and the clipboard among it, with XWayland
-off), `tests/qemu/session_test.py` (a real `startx` session),
-`tests/qemu/guest.py test` (the VT lock), `tests/qemu/install_test.py`
-(both stacks installed side by side) and `tests/qemu/greeter_test.py`
-(greetd, cage and the Wayland greeter).
-
-System deps (Arch package names): `cairo pango libxkbcommon pkgconf
-rustup xorg-server xorg-xinit`, plus `greetd cage` for the login screen
-and `wayland libinput seatd libdrm mesa` for the Wayland stack.
-`x11/install.py deps` and `wayland/install.py deps` check them against
-the running system and print the `pacman -S` line for whatever is
-missing.
-
-## Install
-
-Each stack has an installer of its own, over one shared module
-(`installer.py`):
+## GORDIAN KNOT: The Lock and the Login Screen
 
 ```
-x11/install.py              # Build and install the X11 stack and what both share
-wayland/install.py          # The same for the Wayland stack
-<stack>/install.py -y       # Non-interactive
-<stack>/install.py deps     # Report system dependencies + pacman line
-<stack>/install.py status   # Show installation status
-<stack>/install.py update   # Rebuild and reinstall if source changed
-<stack>/install.py uninstall  # Remove the stack (config preserved)
+gordian_knot                  # lock the session through ext-session-lock
+gordian_knot --vt             # lock on a fresh VT, its switching locked
+gordian_knot --login          # the greetd greeter, in cage or on the TTY
+gordian_knot --check-config   # check the config, name the scheme passwords are hashed with
+gordian_knot --no-sandbox     # skip the renderers' seccomp and Landlock (debugging only)
 ```
 
-Both stacks install side by side, and uninstalling one leaves the other
-whole: What they share (GORDIAN KNOT's PAM file, the unit templates) goes
-with the last one, and the config and greetd's config stay. ABRAXAS and cherrypie, part of
-DEMIURGE, install with either stack unasked and are enabled for that
-stack's session; `--no-abraxas` and `--no-cherrypie` leave one out, and
-`--non-usa` skips ABRAXAS's NOAA weather.
+GORDIAN KNOT draws one screen in two states. The lock and the login screen share its SYSTEM and USER panels, its keypress state machine and its accent, so they match by construction; they differ in whether a username is asked, in who checks the password (greetd at login, PAM directly at the lock) and in what success does. As a greeter it replaces lightdm and lightdm-gtk-greeter: greetd runs it inside cage, where it asks for the username and whatever greetd's PAM asks next, and on success greetd starts DEMIURGE's session. Without a Wayland display it is a text greeter on the TTY.
 
-### During an Arch install
+### How the Lock Is Built
 
-The installer runs inside `arch-chroot`, so DEMIURGE lands on the disk in
-the same pass as the base system:
+The binary is setuid root, and each mode settles its privileges before it does anything else.
 
-```
-arch-chroot /mnt
-x11/install.py -y --user <name> --greetd
-```
+- **A holder and its renderers.** The process that holds the compositor's connection or the VT, the keyboard and the password draws nothing. Each monitor is drawn by a renderer of its own, a separate process run as the user, which maps a buffer shared with the holder (or the VT's framebuffer) and is told only how many characters are typed, whether PAM is busy and the status line, never a key. A panel is drawn again only when what it shows changed, so a tick of the clock redraws the SYSTEM panel alone. After its first frame a renderer confines itself: Landlock leaves it the fonts, `/etc`, `/usr` and `/proc` to read, and a seccomp filter allows 20 system calls, with no exec, fork or thread among them. montauk counted 11 of the 20 in use across the suite's 26 renderers, on the VT and under Wayland; the other nine serve paths those runs did not take, such as a fallback font, a fault and the vDSO's fallback. The filter allowed 69 before. A renderer that dies is started again while the lock holds, and a monitor plugged in under the lock is covered as it appears.
+- **PAM in a child.** Each attempt runs PAM in a forked child, so a crashing module costs one attempt, not the lock, and what PAM says back, pam_faillock's lockout notice among it, is shown rather than dropped. Nothing that runs PAM sets `PR_SET_NO_NEW_PRIVS`, which would make the kernel ignore `unix_chkpwd`'s setuid bit and fail every password.
+- **The password page.** The password lives in one page mapped once, `mlock`ed out of swap and left out of core dumps, and is wiped with `explicit_bzero` after every attempt. Typing never reallocates, so no freed buffer keeps a copy. The holder is undumpable, so the user's other processes can neither attach to it nor read its memory.
+- **Asleep when idle.** The holder sleeps until the compositor, a renderer or PAM has something to say, and a renderer until the clock's next second. An idle session lock woke 108 times in 5 s when it polled every 50 ms; in the test guest its holder and renderer now wake 12 times between them.
+- **The VT lock.** `--vt` takes a fresh console with VT switching blocked (`VT_LOCKSWITCH`), so no client of the session sees the screen or the keys. Its holder becomes root fully, real uid included, and sits at `oom_score_adj -1000`, since a killed holder would be an unlock. Its renderer, run again as the user, draws into `/dev/fb0`, and a VT with no framebuffer shows a text prompt. Since `VT_LOCKSWITCH` outlives the process that set it, a root warden in a session of its own waits on the holder: If the holder dies, the warden gives the console back and locks the session again, so a dead holder neither strands the machine nor leaves it open.
 
-`--user` names the account that will log in — inside a chroot `$HOME`
-is `/root`, and the config, the systemd user units and the sibling
-daemons all belong to somebody else. Holding root directly, the
-installer writes files itself rather than shelling out to `sudo`
-(which a freshly pacstrapped system may not have) and chowns them to
-that account afterwards.
+### What the Lock Computes With
 
-`--greetd` installs `contrib/greetd/config.toml`, its greeter the stack's
-own `gordian_knot --login` inside cage, and enables `greetd.service`, so
-the machine boots to the GORDIAN KNOT login screen instead of a bare TTY.
-Each stack's greeter starts its own session unless
-`[gordian_knot].session_cmd` names another.
+GORDIAN KNOT holds no cipher, hash, key exchange or signature of its own and talks to no network, so there is no public key in its path for a quantum computer to break. A password goes to PAM, which checks it against the system's own hash. On Arch that is yescrypt, memory-hard and symmetric, against which a quantum search gains a square root at most. `--check-config` names the scheme new passwords are hashed with and warns under anything older than yescrypt.
 
-Idle lock and lock-before-suspend need no unit to enable. Set
-`[input.idle] lock_seconds` and demiurge starts `gordian_knot --daemon`
-with the session; demiurge-wl locks on its own timer.
-
-Install layout:
-
-| Path | Owner | Notes |
-|---|---|---|
-| `/usr/local/lib/demiurge/x11/bin/` | root | The X11 stack's binaries; `gordian_knot` mode 4755 (setuid-root) |
-| `/usr/local/lib/demiurge/wayland/bin/` | root | The Wayland stack's, `demiurge-wl-tty` among them; `gordian_knot` mode 4755 |
-| `/usr/local/bin/demiurge`, `/usr/local/bin/demiurge-wl-tty` | root | Links to each stack's window manager, the sessions' entry points |
-| `/etc/pam.d/gordian_knot` | root | `auth include system-auth` |
-| `/usr/share/xsessions/demiurge.desktop` | root | The X11 session's display-manager entry |
-| `/usr/share/wayland-sessions/demiurge.desktop` | root | The Wayland session's |
-| `~/.config/systemd/user/demiurge.service` | user | The X11 window manager's service |
-| `~/.config/systemd/user/demiurge-{x11,wayland}.target` | user | Each stack's session, which both window managers start; binds `graphical-session.target` |
-| `~/.config/systemd/user/{abraxas,cherrypie}@.service` | user | Templates: `abraxas@x11` runs the X11 stack's binary and is wanted by its target, `abraxas@wayland` the Wayland one's |
-| `~/.config/demiurge/config.toml` | user | Copied from `config.default.toml` only if missing |
-| `/etc/greetd/config.toml` | root | Only with `--greetd`; existing one backed up |
-
-`~` is the target account's home, which `--user` sets; it is not
-necessarily the account running the installer. Each session puts its own
-stack's directory first on the PATH of everything it starts, so a key
-bound to `medusa`, or the lock, runs that stack's binary.
-
-If an existing `config.toml` is present, the installer runs
-`gordian_knot --check-config` against it — on install, where a parse
-failure offers a backup (`config.toml.bak`) + replace with the shipped
-default, and on update, where it warns that the schema has moved out
-from under a config that used to work.
-
-## Run
-
-Session launch (display manager path): The X11 session's `.desktop`
-file runs `systemctl --user start --wait demiurge.service`, which logs to
-`journalctl --user -u demiurge`; the Wayland session's runs
-`demiurge-wl-tty`, as greetd or a VT login does.
-
-Under `startx` from a TTY login (the auto-startx and greetd paths),
-demiurge's stderr is the virtual console it started on, which nobody
-reads once X owns the screen. demiurge detects that and moves its output
-onto journald's stream socket: `journalctl -t demiurge`. demiurge-wl-tty,
-started from a VT, does the same: `journalctl -t demiurge-wl-tty`.
-
-Nested X (Xephyr):
+## MEDUSA: Screenshots
 
 ```
-Xephyr :1 -screen 2560x1440 &
-DISPLAY=:1 /tmp/demiurge-build/release/demiurge
+medusa [gui]      # freeze, select, annotate, then copy, save or pin
+medusa full       # write every monitor's frame at once
+  -p DIR          # write the PNG into DIR ($HOME by default)
+  --no-copy       # leave the clipboard alone
 ```
 
-## CLI flags
+MEDUSA follows flameshot's interaction design in an implementation of its own on DEMIURGE's Cairo stack. It freezes the desktop the instant it starts, copying each monitor's frame through ext-image-copy-capture, and shows that still image on the overlay layer of every monitor under a crosshair. A drag selects a region, which stays bright while the rest dims, with handles and its size in pixels beside it.
+
+Annotations go on top of the selection: Arrow (A), rectangle (R), ellipse (C), line (L), marker (M), pencil (P), text (T), blur (B) and numbered steps (N). Each is drawn with the mouse or placed from the keyboard with a cursor the arrow keys move, ten pixels at a time or one with Shift. `[` and `]` change the stroke, and Ctrl+Z and Ctrl+Y undo and redo. Enter copies the result and saves it, Ctrl+S only saves it, Ctrl+P pins it to the screen and saves it and Escape cancels; the PNG is named `medusa-<date>_<time>.png`. A pin is a surface on the overlay layer at the region's place that holds until a key or a click dismisses it. A copy is served by a detached clipboard holder over ext-data-control, which needs no surface focused, so the image stays on the clipboard after MEDUSA exits until another client takes the selection.
+
+## GNOSIS: The File Manager
 
 ```
-demiurge [-c config.toml] [--check-config] [--setup] [-v] [-h]
+gnosis [DIR]      # $HOME by default
 ```
 
-| Flag | Effect |
+GNOSIS is Windows 10's File Explorer in what it does and macOS in how it looks, with no GTK and no Qt: Explorer's keys and mouse, the places and drives down the left, a details list of Name, Date modified, Type and Size, an address bar of the folder's crumbs that becomes a path to type over and a status bar that counts the items listed and selected. Concurrent, atomic and event driven are the rules it is built by, and nothing in it polls.
+
+### The Back and the View
+
+The window keeps no listing, order or selection of its own. It is a view (`core/gnosis/src/view.rs`) over a back (`core/gnosis/src/back.rs`) that owns everything shown, as OUROBOROS parts its front from its back. The window asks for everything through a `Request` (open this folder, order by that column, select these rows), and the back answers by publishing a `Snapshot`, whole and never written again; the window always draws from the one it holds, whatever is published meanwhile. The back is a thread that never waits on a disk. Reading a folder, a file job, an opener, the thumbnails, the icons and the clipboard each run on threads of their own, and nothing polls: Each thread sleeps until it is asked or told, and what it hands back wakes the window through a descriptor.
+
+### Reading a Folder
+
+A folder is read names first: `getdents64` in batches of 256 KiB gives each name with the kind the kernel already knows, so the folder is listed before any file in it is looked at, and sizes, dates and link targets follow. A folder of more than one batch is shown as it fills, the names read so far told each time they double or a second passes, the new ones merged into the order there is so nothing is ordered twice. Sizes and dates are read only where a column shows them or the list is ordered by them. The folder is watched from before it is read, and a name made, renamed, removed or written again changes the listing in place, the selection kept by name and the cursor on its row.
+
+### Order and Search
+
+Every order is sublimation's, montauk's sort and search core, built from the montauk checkout and reached through its C interface; GNOSIS keeps no sort or matcher of its own. Each entry's sort key is made once, and its plain byte order is the order a person expects. Names sort in natural order without regard to case (`file2` before `file10`), and each Latin letter sorts where Unicode's root collation (DUCET 13.0) puts it [2], its marks in that collation's order, so résumé sorts beside resume, é before è, æ as ae, ß as ss, ı after i and þ after z. The 688 lowercase Latin letters are a table of GNOSIS's own, and `core/gnosis/tests/collation.pl` prints that table from Perl's Unicode::Collate and holds GNOSIS's order to it, a second implementation of the algorithm in a second language. Folders can be kept apart, as Explorer keeps them. The search is sublimation's literal matcher over names folded once, spread across its workers in a large folder, and the list underlines where each name matched.
+
+### Icons and Thumbnails
+
+Icons come from the freedesktop icon theme the config names, found as the Icon Theme Specification describes, through the themes it inherits and hicolor; SVGs are drawn by the system's librsvg through inline FFI. A file's type comes from its name, through the shared MIME database's globs. An image wears its thumbnail in its icon's place: A PNG of at most 128 px in the freedesktop thumbnail cache other applications share, made only for the rows in sight, nearest the cursor first and none for rows a scroll passes over, with the last 1,024 kept and a failed image not decoded again until it changes. Every icon is found and drawn off the window's thread, and a row takes its icon as it lands.
+
+### File Operations
+
+A copy, a move, a deletion and the trash are jobs the back runs one at a time on a thread of their own, and what a job puts in a folder lands whole or not at all: The window answers its keys while gigabytes are copied. A copy is written under a hidden name beside its destination and renamed into place once complete; a move within a filesystem is a rename, and one across filesystems is a copy that lands the same way before the original is removed. A rename never writes over what is there (`RENAME_NOREPLACE`). The status bar shows the item a job is on, a line along its top grows with the items done and a mark at its end stops the job before its next item. A name that is taken asks Keep Both, Replace, Skip or Cancel, and a deletion for good asks first. The trash is the freedesktop trash on any filesystem: The home trash for a file on the home's filesystem and that filesystem's own trash elsewhere, so trashing is always a rename.
+
+Copy and cut put files on the system clipboard in the types other file managers read (`text/uri-list`, GNOME's `x-special/gnome-copied-files` and plain paths), and a paste takes the files another program copied. Files drag out of GNOSIS into other programs and drop into it from them, moved into the folder they land on or copied where Ctrl is held. Drives come from udisks2 over D-Bus: A click mounts a drive if needed and opens it, and the mark on its row unmounts it. The right button, Shift+F10 and the Menu key open a menu of what they fall on (a row, the list, a place or a drive), drawn as the bar's menus are on a popup surface the compositor places.
+
+### Keys
+
+| Key | Does |
 |---|---|
-| `-c` / `--config PATH` | Override config path (default `~/.config/demiurge/config.toml`) |
-| `--check-config` | Parse config, print `demiurge: config ok (PATH)` on success, exit 0/1. No WM startup. |
-| `--setup` | lxappearance replacement: regenerate `~/.gtkrc-2.0`, `~/.config/gtk-3.0/settings.ini`, `~/.icons/default/index.theme` from `[cursor]` + `[font]`. Exit without starting the WM. |
-| `-v` / `--version` | Print version |
-| `-h` / `--help` | Usage |
-
-## Config reference
-
-Path: `~/.config/demiurge/config.toml`. ENOENT falls back to
-`Config::default()`. Hot-reloaded via inotify on `IN_CLOSE_WRITE`.
-
-### `[general]`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `tags` | `[String]` | `["X", "Y", "Z"]` | Must be non-empty |
-| `default_layout` | `String` | `"floating"` | `floating`, `tile`, or `monocle` |
-| `master_ratio` | `f64` | `0.5` | `(0.0, 1.0)` exclusive |
-| `title_bars` | `bool` | `false` | Title bars on floating windows (see below) |
-| `alt_tab_preview` | `bool` | `true` | demiurge-wl's overlay of the windows cycled through while Alt is held |
-
-Title bars: With `title_bars = true`, every floating normal window and
-dialog sits in a frame under a 30 px bar with its title and macOS traffic
-lights. Close asks the window to close, minimize hides it on its tag, and
-zoom does what Super+= and Super+- do; dragging the bar moves the window.
-The lights go grey on an unfocused window. Tiled windows stay borderless,
-and a tag switched to a tiled layout drops its frames until it floats
-again. A window that asks for no decorations through `_MOTIF_WM_HINTS`
-(Chromium's tab strip, GTK header bars) gets no frame, and fullscreen
-hides the bar. GNOSIS draws the same bar itself when nothing frames it.
-Frames are in the save-set, so if DEMIURGE goes away the server hands
-every window back to the root. Under demiurge-wl the same bar goes on every
-floating window that asks xdg-decoration for server-side decorations.
-
-The layout toggle tiles every window on the tag except those floating on
-their own (dialogs, transients, and windows dragged or zoomed out of the
-tiles).
-
-### `[bar]`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `height` | `u32` | `40` | Panel height in px; hot-reloads |
-| `font` | `String` | `"Noto Sans 9"` | Pango font string |
-| `bg` / `fg` | `String` | `#121212` / `#888888` | Hex `#RRGGBB` |
-| `clock_format` | `String` | `"%a %b %d %Y   %I:%M:%S %p %Z"` | `strftime` syntax. Rendered with `font_features="tnum"` for stable digit widths. |
-| `tag_focused_bg` | `String` | `#4A4881` | |
-| `tag_focused_fg` | `String` | `#ffffff` | |
-| `tag_occupied_fg` | `String` | `#888888` | |
-| `tag_empty_fg` | `String` | `#555555` | |
-| `notification_fg` | `String` | `#e5a93d` | Color for transient `NOTIFICATION:` text in the bar center |
-
-### `[cursor]` and `[font]`
-
-lxappearance replacement. `[cursor] theme` is exported as `XCURSOR_THEME`
-and `[cursor] size` as `XCURSOR_SIZE` at WM init so every spawned child
-inherits. `demiurge --setup` writes the equivalent GTK + icon defaults
-files.
-
-`[cursor] auto_hide` is the unclutter replacement: when true, the cursor
-hides after `auto_hide_seconds` of no pointer motion and reappears the
-moment you move the mouse. `auto_hide_seconds = 0` with `auto_hide =
-true` gives "always hidden except while actively moving" — keyboard-
-forward extreme. The auto-hide is force-suspended during a Super+drag
-operation so the cursor stays visible while you're dragging a window.
-Hot-reloadable along with the rest of the config; toggling
-`auto_hide = false` immediately force-shows.
-
-| Key | Type | Default |
-|---|---|---|
-| `cursor.theme` | `String` | `"default"` |
-| `cursor.size` | `u32` | `24` |
-| `cursor.auto_hide` | `bool` | `false` |
-| `cursor.auto_hide_seconds` | `u32` | `5` |
-| `font.default` | `String` | `"Noto Sans 9"` |
-
-### `[input]`
-
-Settings DEMIURGE owns directly. The point: external tools (`xset`,
-`setxkbmap`) get clobbered by X server resets, MappingNotify echoes,
-USB keyboard hot-plug, etc., so a one-shot startup command silently
-becomes wrong over the course of a session. Putting these in the
-config means DEMIURGE re-applies them on every event that would
-otherwise reset them, and pulls the surface into one place that
-hot-reloads with the rest of the config.
-
-#### `[input.keyboard]`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `repeat_delay` | `u32` ms | `0` | Milliseconds before auto-repeat starts. xset r rate's first arg. `0` means "leave server default in place" — DEMIURGE doesn't touch the setting. |
-| `repeat_rate` | `u32` per sec | `0` | Repeats per second after the delay. xset r rate's second arg. `0` means "leave server default". |
-| `layout` | `String` | `""` | XKB layout (e.g. `"us"`, `"us,de"`). Empty = leave default. |
-| `variant` | `String` | `""` | XKB variant (e.g. `"dvorak"`, `"colemak"`). |
-| `options` | `[String]` | `[]` | XKB options pass-through. Common values: `"caps:escape"`, `"ctrl:nocaps"`, `"compose:menu"`, `"altwin:swap_lalt_lwin"`. List is the full set; existing options are cleared before applying. |
-
-If `repeat_delay` or `repeat_rate` is non-zero, DEMIURGE applies the
-values via XKB SetControls at startup, re-applies on every
-MappingNotify event (USB hot-plug, layout switch, external
-setxkbmap), and re-applies on config hot-reload.
-
-If any of `layout` / `variant` / `options` is non-empty, DEMIURGE
-applies the layout via XKB at startup and re-applies on hot-reload.
-Implementation note: the X server takes RMLVO via xkbcomp's rules
-parser; DEMIURGE invokes `setxkbmap` internally to push the values
-(setxkbmap is part of the standard X11 stack). Replaces
-`setxkbmap -layout … -option …` from startup.commands.
-
-#### `[input.idle]`
-
-Single source of truth for "when does the session go dark"
-thresholds. GORDIAN KNOT's idle daemon reads `lock_seconds` from
-here; DEMIURGE's session applies the DPMS and screensaver timeouts
-to the X server.
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `lock_seconds` | `u32` | `0` | Idle threshold for GORDIAN KNOT. Above `0`, demiurge starts `gordian_knot --daemon` with the session: Idle lock plus lock-before-suspend. `0` = no daemon (read at session start). |
-| `screensaver_seconds` | `u32` | `0` | X11 SetScreenSaver timeout. `0` = leave default. |
-| `dpms_standby_seconds` | `u32` | `0` | DPMS standby timer (monitor low-power). |
-| `dpms_suspend_seconds` | `u32` | `0` | DPMS suspend timer (deeper low-power). |
-| `dpms_off_seconds` | `u32` | `0` | DPMS off timer (monitor fully off). |
-
-DPMS is enabled when any of the three timers is non-zero; if all are
-zero, DEMIURGE leaves DPMS state alone (does not enable, does not
-disable). The three timer fields can be set independently — fields
-left at `0` retain whatever the X server currently has for that
-slot.
-
-#### `[input.bell]`
-
-X11 audible bell. Most keyboard-forward setups want this off
-permanently; this is the place to do it once.
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `enabled` | `Option<bool>` | unset | `false` silences (volume forced to 0). `true` enables; combine with `volume` for level. Unset = leave default. |
-| `volume` | `Option<u8>` | unset | 0–100. Server clamps. |
-| `pitch_hz` | `Option<u16>` | unset | Bell pitch in Hz. |
-| `duration_ms` | `Option<u16>` | unset | Bell duration in milliseconds. |
-
-Applied via `ChangeKeyboardControl`. The four fields use `Option`
-because "explicitly opted out" is meaningfully different from "left
-the default in place" — TOML omitting the field means the latter.
-
-### `[[display]]`
-
-Per-output mode + Dynamic Super Resolution (DSR) + DPI ownership.
-Each entry matches one output by connector name (or EDID model
-substring); first match wins. Outputs not matching any entry keep
-their server-default state.
-
-```toml
-[[display]]
-match = "DP-1"           # output connector name or EDID substring
-mode = "2560x1440"       # native panel mode
-dsr_multiplier = 2.0     # render at 5120x2880, downscale to 2560x1440
-dpi = 138
-filter = "bilinear"      # X11: "bilinear" | "nearest"
-                         # Wayland: "bilinear" (default), Lanczos shader follow-on
-```
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `match` | `String` | required | Connector name (`"DP-1"`, `"HDMI-A-0"`) or EDID model substring (case-insensitive). |
-| `mode` | `String` | `""` | Panel mode (`"WIDTHxHEIGHT"`). Empty = leave current mode. |
-| `dsr_multiplier` | `f64` | `1.0` | Framebuffer is rendered at this multiple of the panel size and downscaled for scanout. `2.0` = render 4× the pixels. |
-| `dpi` | `u32` | `0` | X server reported DPI. `0` = leave default. Subsumes `xrandr --dpi`. |
-| `filter` | `String` | `"bilinear"` | Downscale filter. X11 only honors bilinear/nearest; Wayland defaults bilinear with Lanczos as a future quality option. |
-
-**X11 implementation:** Applied via RandR's CRTC transform matrix
-(internally invokes `xrandr` from inside DEMIURGE). The driver's
-scanout pipe does the GPU-side downscale; the wire signal stays at
-native bandwidth. Replaces `xrandr -s`, `xrandr --scale`, and
-`xrandr --dpi` lines from startup.commands.
-
-**Wayland implementation:** Applied as a compositor-side render
-pass in demiurge-wl. Clients render into an offscreen GLES texture
-sized at `panel_size × dsr_multiplier`; a downscale pass blits that
-texture to the scanout target with bilinear sampling. Lower-quality
-filter than what's possible (Lanczos compute shader is a future
-upgrade; same TOML reaches it). The pass runs on both backends; the
-first `[[display]]` entry's multiplier applies to the one monitor driven
-today, and per-output matching comes with multi-output.
-
-**No `[[display]]` entry = no DSR.** Both implementations skip the
-pass entirely when `dsr_multiplier == 1.0`, so the cost when
-disabled is zero.
-
-### `[startup]`
-
-```toml
-[startup]
-commands = [
-    "xrdb -merge ~/.Xresources",
-]
-
-[[startup.spawn]]
-cmd = "kitty"
-
-[[startup.spawn]]
-cmd = "kitty --class montauk-term -e montauk"
-```
-
-`commands` runs each entry via `spawn::spawn()` at WM startup.
-Fire-and-forget.
-
-`[[startup.spawn]]` launches `cmd` at startup. Which tag a window lands
-on is cherrypie's to answer: A rule's `workspace = "Z"` names the tag. An
-entry still carrying `tag` (the form before v0.9.0) is moved once, on the
-first start of v0.9.0, into a cherrypie rule for its class (`class`, or the
-first token of `cmd`), and the `tag` line leaves this file; until then it
-routes the next window of that class to the tag, kept unmapped until the
-tag is viewed. Config-load validation rejects unknown tag names and empty
-commands.
-
-### `[[keybind]]`
-
-```toml
-[[keybind]]
-mods = ["Super", "Shift"]    # Any subset of Super/Alt/Control/Shift
-key = "Return"               # Keysym name or 0x... hex
-action = "spawn"             # See action table below
-args = "kitty"               # Optional; required for some actions
-```
-
-Actions:
-
-| Action | `args` | Effect |
-|---|---|---|
-| `spawn` | command string | `posix_spawn` the command; metacharacters trigger `sh -c` wrapping |
-| `close_window` | — | Send `WM_DELETE_WINDOW` to focus |
-| `quit` | — | Clean WM shutdown |
-| `mru_next` | — | Alt+Tab forward through the MRU ring, **restricted to the active tag** |
-| `mru_prev` | — | Alt+`/Alt+Shift+Tab backward through the MRU ring, active tag only |
-| `mru_next_global` | — | Super+Tab forward across **all tags** (switches tag as needed) |
-| `mru_prev_global` | — | Super+Shift+Tab backward across all tags |
-| `view_tag` | `"1"` .. `"N"` | Switch focused monitor to tag (1-indexed). On multi-monitor, swaps with another monitor if it was already showing that tag. The tag already in view opens the tag menu instead (see below). |
-| `view_prev_tag` | — | Previous tag on focused monitor |
-| `view_next_tag` | — | Next tag on focused monitor |
-| `move_to_tag` | `"1"` .. `"N"` | Move focused window to tag (visibility follows: stays mapped iff some monitor is showing the destination) |
-| `toggle_above` | — | Toggle `_NET_WM_STATE_ABOVE` on focused |
-| `toggle_fullscreen` | — | Toggle `_NET_WM_STATE_FULLSCREEN` on focused |
-| `zoom_in` | — | Super+=: Fill the work area below the bar with the focused window (not fullscreen; the bar stays). A tiled window floats out for it. Advertised as maximized, and an application's own maximize request zooms the same way. A drag ends the zoom; a mode change refits it. |
-| `zoom_out` | — | Super+-: Return the zoomed window to its geometry before the zoom, or to its tile |
-| `minimize` | — | Super+h: Hide the focused window on its tag. It leaves the tiles, focus and Alt+Tab until the tag menu or a pager restores it; an application's own minimize button (ICCCM IconicState) does the same. |
-| `toggle_layout` | — | Cycle active tag's layout |
-| `run_prompt` | — | Show bar run prompt with `$PATH` tab-completion |
-| `screenshot` | — | Write `~/Pictures/screenshot-YYYYmmdd-HHMMSS.png` via `XGetImage` + Cairo PNG |
-| `lock` | — | Spawn `gordian_knot` |
-| `volume_up` / `volume_down` | — | `wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%±`, read back, fire bar notification |
-| `volume_mute` | — | Toggle `@DEFAULT_AUDIO_SINK@` mute, fire bar notification |
-| `volume_mic_mute` | — | Toggle `@DEFAULT_AUDIO_SOURCE@` mute, fire bar notification |
-| `brightness_up` / `brightness_down` | — | `xbacklight -inc 5` / `-dec 5`, read back, fire bar notification |
-| `media_play_pause` / `media_next` / `media_prev` | — | `playerctl`, fire bar notification with current state + track |
-
-The tag menu: Pressing the key of the tag already in view (Super+2 on
-tag Y), or clicking that tag on the bar, drops a list of the tag's windows
-under its label, minimized ones marked with a diamond. From the key the
-first entry is selected; Up and Down move, Enter picks, Escape closes.
-With the mouse, hovering selects, a click picks and a click anywhere else
-closes. Picking a window restores it if minimized, then focuses and raises
-it.
-
-Modifiers: `Super`, `Alt`, `Control`, `Shift`. Recognized keysym names
-are in `core/demiurge/src/keys.rs::name_to_keysym`. Unknown keysyms can be specified
-as raw hex (`0xff09` for Tab). Lock/NumLock are stripped from incoming
-state before matching.
-
-### `[gordian_knot]`
-
-Consumed by the locker binary. `demiurge` itself ignores it.
-
-| Key | Type | Default |
-|---|---|---|
-| `bg` | `String` | `#121212` |
-| `fg` | `String` | `#c8c8c8` |
-| `accent` | `String` | `#e5a93d` |
-| `font` | `String` | `"monospace 12"` |
-| `idle_timeout_seconds` | `u64` | `600` |
-| `prompt` | `String` | `"PASSWORD"` |
-| `session_cmd` | `[String]` | The greeter's own stack's session (see GORDIAN KNOT) |
-| `session_env` | `[String]` | Likewise |
-
-## Window cycling (cyclical MRU ring)
-
-`wm.mru: Vec<Window>` ordered most-recently-used-first; each window
-appears exactly once. Two cycling scopes:
-
-- **Alt+Tab / Alt+` / Alt+Esc** (`mru_next`, `mru_prev`) — cycle
-  windows on the **active tag only**. Tag stays put. Classic
-  same-desktop window switcher.
-- **Super+Tab / Super+Shift+Tab** (`mru_next_global`,
-  `mru_prev_global`) — cycle across **all tags**. The tag switches
-  as needed while you hold the modifier; on release, you land on the
-  target's tag with the target focused.
-
-On first press, `mru.rs` grabs the keyboard, freezes the candidate
-list under the requested scope, and sets a `cycle_index` pointing at
-the visually-raised target. Further presses advance the index modulo
-the candidate count. On modifier release, `finish_cycle` commits
-`candidates[index]` to position 0 of `wm.mru` via the normal
-`on_focus` path.
-
-`focus_window` dedupes: any focus change removes the target from the
-ring and re-inserts at position 0. Destroyed windows are scrubbed
-from the ring via `on_unmanage`.
-
-## Multi-monitor
-
-Each RandR output gets its own independent active tag. `wm.active_tags`
-is a `Vec<usize>` parallel to `wm.monitors`; entry `i` is the tag
-visible on monitor `i`. `wm.focused_monitor` is the index of the
-monitor receiving the next user action — view_tag, new-window spawn,
-toggle_layout all route to it.
-
-A tag can be visible on at most one monitor at a time. If you
-`view_tag T` on monitor A while monitor B is already showing tag T,
-the views swap: B takes the tag A was on, A takes T. This is
-XMonad-style behavior; it's the only sensible answer that doesn't
-duplicate one tag's clients across two monitors.
-
-`focused_monitor` updates implicitly via click-to-focus (the clicked
-window's monitor becomes focused) and via bar tag clicks (the clicked
-panel's monitor becomes focused, then the requested tag is applied
-there).
-
-`arrange()` iterates monitors and tiles each one's active tag's
-clients within that monitor's bar-reserved work area. Layouts stay
-keyed on tag (one `Layout` per tag, not per monitor-tag pair) — since
-a tag is on at most one monitor at a time, there's no ambiguity.
-
-`_NET_CURRENT_DESKTOP` reports the focused monitor's tag (the EWMH
-spec doesn't have a per-monitor slot). `_NET_WM_DESKTOP` on a client
-is its tag; the client is mapped iff some monitor is showing that tag.
-
-RandR hot-plug resizes `active_tags` in lockstep: Shrink truncates
-and clamps `focused_monitor`; growth appends new entries picking
-unique tags so a freshly-plugged screen lands on a previously-hidden
-tag rather than mirroring an existing view.
-
-### Output modes
-
-X scans out whatever mode an output was last given, so DEMIURGE takes
-two decisions the server leaves open:
-
-- **The panel changes:** When an output's advertised mode list changes
-  (hot-plug, or a monitor switching its input layout, as an LG DualUp
-  does leaving picture-by-picture), DEMIURGE sets the new preferred
-  mode. An output a `[[display]]` entry gives a `mode` keeps that mode.
-- **A fullscreen client leaves its mode behind:** X does not revert a
-  RandR mode set when the client that made it dies. A mode change made
-  while a fullscreen client exists belongs to that client, and so does one
-  made before it maps, however long before (Wine sets the mode before
-  mapping its window; DOOM five seconds before), while the output still
-  sits on that mode. When no fullscreen client remains, the output returns
-  to its preferred mode (or its `[[display]]` mode). A game killed
-  mid-session no longer strands the desktop at its resolution, and a game
-  that restores its own mode is never second-guessed. A window that asks
-  for exactly a monitor's size is fullscreen whether or not it says so, as
-  DOOM's does not.
-
-A mode set by hand (`xrandr -s`) stays while no fullscreen client comes;
-the accepted cost is that a fullscreen video played afterwards takes it
-back to the preferred mode when it closes. A mode changed and changed back
-by hand leaves nothing to claim. Every mode change re-arranges the tiles
-against the new geometry. Both decisions run on RandR notify and window
-events; nothing polls.
-
-## New-window placement
-
-A floating window that asks for no position of its own (no USPosition in
-WM_NORMAL_HINTS) opens centered in the work area of the monitor showing
-its tag, below the bar, its size clamped to that area. Most clients ask
-for 0,0, which would put them under the bar. A user-specified position
-(`-geometry`) is kept. With cherrypie running, DEMIURGE asks it where
-each window goes before mapping, and this placement is the fallback. When
-a move or resize ends, DEMIURGE reports where the window was left, and
-cherrypie's window memory saves the spot in the rule for that class.
-demiurge-wl asks the same of each window: An xdg toplevel at its initial
-commit, with the app_id and title it set, its first configure waiting for
-the answer, and an X11 window at its map request. It reaches the Wayland
-stack's cherrypie on the socket named for its own Wayland display, with
-no XWayland needed.
-
-## Notifications
-
-Volume, brightness, and media keybinds fire a transient `NOTIFICATION:`
-message that replaces the focused-window title in the bar center for
-1500 ms, rendered in `bar.notification_fg`. Format:
+| Arrows, Page Up, Page Down, Home, End | Move the cursor and select its row; Shift extends the selection, Ctrl moves the cursor alone |
+| Ctrl+Space | Put the cursor's row in or out of the selection |
+| Typing a name | Jump to the first name that begins so; one letter again and again goes from name to name |
+| Enter | Open a folder, or a file with its opener |
+| Backspace or Alt+Left, Alt+Right | Back, forward |
+| Alt+Up | Up to the parent, the cursor on the folder left |
+| Ctrl+L, Alt+D or F4 | Type a path |
+| Ctrl+F, Ctrl+E or F3 | Search the folder |
+| Ctrl+A | Select every row |
+| Escape | Select none, then clear the search, then stop the running job |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste files |
+| Delete, Shift+Delete | Move to the trash, delete for good after asking |
+| F2 | Rename in place |
+| Ctrl+Shift+N | New folder |
+| Shift+F10 or Menu | The menu of what is selected |
+| Ctrl+H | Show or hide hidden files |
+| F5 or Ctrl+R | Read the folder again |
+| Ctrl+W | Close |
+
+The mouse works as Explorer's does: A click selects, Ctrl+click toggles and Shift+click extends, a double click opens, a drag from beside the names draws a selection band, a drag on a name carries the selection and a click on a column header orders by it.
+
+## ABRAXAS: Color Temperature by the Sun
 
 ```
-NOTIFICATION: System Volume, 50%.
-NOTIFICATION: System Volume, MUTED.
-NOTIFICATION: Microphone, MUTED.
-NOTIFICATION: Brightness, 75%.
-NOTIFICATION: Playing, Title — Artist.
-NOTIFICATION: Paused.
+abraxas                          # run the daemon (also --daemon)
+abraxas --status                 # sunrise, sunset, the sun's elevation, the mode and its temperature
+abraxas --set TEMP [MINUTES]     # move to TEMP over MINUTES (3 by default)
+abraxas --resume                 # back to the sun's schedule
+abraxas --set-location LAT,LON   # where the sun is computed for
+abraxas --reset                  # clear the override, restore the gamma and exit
+abraxas --benchmark              # time the daemon's calls in nanoseconds
 ```
 
-Expiry is checked on every `redraw_bar` call; since the 1-second
-timerfd tick drives redraws, notifications clear with at most ~1 s
-overshoot past TTL.
+### The Solar Grayline
 
-Runtime deps for the action handlers (not enforced at build time):
-`wpctl` (wireplumber), `xbacklight`, `playerctl`.
+ABRAXAS computes sunrise, sunset and the sun's elevation offline, from NOAA's solar equations after Jean Meeus's algorithms [1], for any latitude and longitude. The screen sits at 6500K by day and 2900K by night and moves between them on a sigmoid:
 
-## Bar redraw (per region, by comparison)
+```
+            1
+f(x) = -----------      normalized to exactly [0, 1] over x in [-1, 1], k = 8
+        1 + e^(-kx)
+```
 
-Both stacks' bars are drawn by one painter, `core/demiurge/src/bar.rs`. Each
-panel, one per monitor, owns a persistent Cairo `ImageSurface`, its width
-split into four regions side by side:
+A sigmoid changes slowly at its ends and quickly through its middle, so a transition starts and finishes without a visible step. The raw curve never quite reaches 0 or 1, so ABRAXAS normalizes it to hit both exactly at the window's edges and lands on its target with nothing left over. Dusk runs 180 minutes centered 30 minutes before sunset, so most of the shift happens in the last hour of daylight; dawn runs 90 minutes centered 30 minutes after sunrise, so the screen stays warm while a room is still dim.
 
-| Region | Width | Purpose |
-|---|---|---|
-| tags | measured: `TAGS_EDGE_PAD + Σ(padded tag widths) + TAGS_EDGE_PAD` | Tag labels, the active highlight, urgent and occupied colors |
-| prompt | `PROMPT_MAX_W = 600` | Run-prompt input (primary panel only) |
-| title | remainder | Focused-window title or notification (primary panel only) |
-| clock | `CLOCK_MAX_W = 400` | Date/time, right-aligned in tabular figures |
+An override from `--set` follows the same curve from the current temperature to its target, then holds until the sun's schedule comes back to it: The next dusk for a warmer target, the next dawn for a cooler one. The CLI writes the override to a file the daemon watches, and the daemon moves the gamma; with no daemon running, the CLI says the override waits for one.
 
-On a bar too narrow for all four, the clock keeps its room first, then
-the tags, then the prompt. The regions never overlap, and each region's
-drawing is clipped to it, so drawing one never touches another.
+### The Daemon
 
-The tag strip's width is measured when the painter is made (at startup
-and on any `reload_config`) by running each padded tag name through a
-throwaway Pango layout against the active font and summing the pixel
-widths. `TAGS_EDGE_PAD = 20` provides a mirrored pad on each end of the
-strip; the prompt region abuts the trailing pad so the `> ` prefix always
-lands exactly one edge-pad past the last tag's right edge, regardless of
-tag-name length or font choice.
+The daemon is one thread on an io_uring loop driven by raw syscalls, with no liburing: One `io_uring_enter` a minute when nothing else wakes it, more often through an override's ramp, with multi-shot polls on inotify (its config and its override), a signalfd (SIGTERM and SIGINT) and the compositor's connection. It starts no process and opens no network connection. Before the loop it sandboxes itself. Landlock leaves it its config directory to write and `/dev`, `/proc`, `/usr`, `/etc` and `/lib` to read, with nothing to execute; seccomp-bpf allows 23 system calls and kills the process on any other; prctl sets no new privileges, no core dumps and a 1 ns timer slack. The 23 come from montauk: Its syscall-set trace counted 22 in use under the filter through ABRAXAS's tests in the QEMU guest (a monitor lit, monitors plugged and pulled, an override set and completed, a resume, a new location and an override held over a restart), and the 23rd serves malloc growing the heap. The filter allowed 91 before.
 
-Each panel remembers what each region was last drawn showing.
-`Painter::paint` takes what the bar shows now, draws only the regions
-whose part of it changed (every region the first time) and returns them;
-the stack puts those rects on its screen. On X11, `wm.commit_bar()` runs
-once per event-loop iteration (in `main.rs::run`) and `put_image`s each
-rect drawn, and an Expose puts the panels whole; demiurge-wl uploads each
-into the panel's texture and damages it. With nothing changed, nothing is
-drawn or sent.
+Gamma goes through wlr-gamma-control on each monitor, following monitors as they are plugged and pulled. A temperature becomes a ramp through a table of blackbody whitepoints every 100K from 1000K to 25000K, interpolated between. DEMIURGE gives one gamma control to a monitor and gives the CRTC back the ramp it was found with when the control goes, so the screen returns to normal when ABRAXAS stops.
 
-The clock is read on its 1 Hz tick (`tick_clock`). A tick that lands
-inside the same wall-clock second leaves its text as it was, so it draws
-nothing and makes no damage.
+## cherrypie: Window Policy
 
-The net effect: the 1 Hz clock tick pushes only the clock rect (a
-400 px wide region, ~64 KB at 40 px tall) instead of the full panel
-(~400 KB). Title/notification/prompt updates similarly ship only
-their region's pixels. On NVIDIA X11 with
-`ForceFullCompositionPipeline = On`, the compositor's per-event
-recomposition cost scales with damage rect size, so shrinking the
-damage rect directly reduces GPU load.
+"Diane, if you ever get up this way, that cherry pie is worth a stop."
 
-## Hot-reload
+```
+cherrypie                       # run on ~/.config/cherrypie/config.toml
+cherrypie -c PATH               # another config
+cherrypie --learn-after SECS    # how long a new class's window stays open to be learned (30)
+cherrypie --dry-run             # log matches, learning and memory without acting on them
+cherrypie -V                    # the version
+```
 
-inotify watches the config file on `IN_CLOSE_WRITE`. On change,
-`wm::reload_config` applies:
+cherrypie decides where windows go, and DEMIURGE carries the decision out. DEMIURGE asks cherrypie about every window before it is first shown: An xdg toplevel at its first commit, whose first configure waits for the answer, and an X11 window at its map request. cherrypie matches the window's class, title, role and process by regex and its type by name against TOML rules, and answers with one placement folded from every rule that matched, a later rule overriding an earlier one: The tag, the geometry (a monitor and a place and size against its work area), fullscreen, floating and focus. With no answer within 100 ms, or no cherrypie running, DEMIURGE's own placement decides; cherrypie acts on no window itself. It replaces devilspie and devilspie2, with TOML in place of devilspie2's Lua.
 
-- Keybindings: recompiled, ungrabbed, regrabbed
-- Colors, font, clock format: reapplied to bar
-- Bar height: panel windows reconfigured, `_NET_WM_STRUT_PARTIAL`
-  re-emitted, `_NET_WORKAREA` updated, `arrange()` triggered
-- `master_ratio`: reapplied
-- `title_bars`: frames added or removed at once
+It also learns. A window of a class no rule matches is placed at once by a rule cherrypie holds for the class with default actions, and if a window of the class is still open 30 seconds later, that rule is appended to the config as text for the user to edit, the rest of the file untouched. Installers, consoles and launch helpers close well inside that time and leave nothing behind. When a window is moved or resized, DEMIURGE reports where it was left, and cherrypie writes that spot into the rule that decides the window's geometry, as the monitor's name and percentages of its work area, so the class opens there next time: A learned rule remembers freely and a hand-written one only where it asks to. The file is edited through toml_edit, so its comments, order and formatting stay as they were. The config reloads on every save, written in place or renamed over (inotify's `IN_CLOSE_WRITE` and `IN_MOVED_TO`), on a poll(2) loop with a signalfd for a clean shutdown.
 
-Keybindings can be edited and applied without restarting the session.
+### The Window-Policy API
+
+cherrypie listens on `$XDG_RUNTIME_DIR/cherrypie-$WAYLAND_DISPLAY.sock`. The protocol is REST-shaped JSON, one object per line, over one persistent connection; the compositor asks and cherrypie answers:
+
+```
+-> {"id":1,"op":"PUT","path":"/monitors","body":[{"name":"HDMI-A-1","rect":{...},"work_area":{...}}]}
+<- {"id":1,"status":204}
+-> {"id":2,"op":"POST","path":"/windows","body":{"window":7340035,"class":"kitty","title":"~",...}}
+<- {"id":2,"status":200,"body":{"geometry":{"x":512,"y":236,"w":1536,"h":1008},"focus":true}}
+-> {"id":3,"op":"PUT","path":"/windows/7340035/geometry","body":{"monitor":"HDMI-A-1","rect":{"x":256,"y":140,"w":1280,"h":1420}}}
+<- {"id":3,"status":204}
+-> {"id":4,"op":"DELETE","path":"/windows/7340035"}
+<- {"id":4,"status":204}
+```
+
+A field left out of a placement is the compositor's to decide. X11 windows are asked about over the same API as Wayland ones, so placement needs no X connection. The types are `cherrypie::api`.
+
+## torrentius: The Drawing Core
+
+torrentius is the drawing core DEMIURGE, GORDIAN KNOT, GNOSIS and MEDUSA share, named for Johannes Torrentius, the 17th-century Dutch painter said to have painted with a camera obscura. It is a module of `core/demiurge`: Cairo and Pango primitives that know nothing of where their pixels go. A program draws into a Cairo surface and uploads it itself, to a wl_shm buffer or a GL texture, so the same code draws for the compositor's renderer and for a client's buffer.
+
+- An opaque RGB24 surface of any size, with its context.
+- Font options for subpixel anti-aliasing in RGB order, hinted slightly with hint metrics on, which each of the four sets on the text it draws.
+- A rectangle's path with rounded corners: The square under the bar's tag in view, the menus and GNOSIS's view.
+- A `#RRGGBB` color read for Cairo, black where it does not parse, so a color the config names is read one way in every program.
+- A framed panel in montauk's style: A one-pixel border, its title breaking the top edge in the accent color, labels at the left and values aligned right, with the height a number of rows needs, so panels stack without a fixed size. GORDIAN KNOT's lock draws its SYSTEM and USER panels with it, on the VT and under Wayland.
+- A surface written to a PNG, its directories made first: MEDUSA saves through it.
+
+Its tests hold the color parsing, the font options and the surface's format and size to what the programs expect.
 
 ## Architecture
 
-Each window manager is single-threaded: X11 through `x11rb` (pure Rust, no
-Xlib), Wayland through smithay. Cairo + Pango draw everything, `serde` +
-`toml` read the config. Every component is a core crate of what is not one
-stack's, with an X11 and a Wayland binary over it.
-
 ```
-core/
-  demiurge/       config, action, layout, monitor, mru, keys, bar (the
-                  painter), titlebar, tag_menu, drag, prompt, notify,
-                  spawn, clock, journal, session, xsettings, torrentius
-  gordian_knot/   PAM (inline libpam FFI, a forked child per attempt),
-                  privsep, the secret, keyinput, the renderer and its
-                  sandbox (ui, seccomp, landlock), the VT lock (vt, fb,
-                  warden), greetd and login (the greeters' conversation),
-                  greeter (inside cage, either stack's), screen (the
-                  panels it and the Wayland lock draw), sysinfo
-  medusa/         overlay (the frozen desktop, the selection, every key),
-                  tools (the annotations), cli
-  gnosis/         browser (the window's contents and keys), fs, thumbs,
-                  drives, cli
-  abraxas/        solar, sigmoid, weather, zipdb, config, the io_uring
-                  daemon loop and its sandbox, gamma (the backend trait)
-  cherrypie/      rules, learn, memory, place, the API and its server,
-                  the window manager's client, the daemon and its
-                  backend trait
-
-x11/
-  demiurge/       The window manager: wm, event, keys, mouse, frame,
-                  layout, monitor, modes, display, bar, tag_menu, mru,
-                  ewmh, atoms, cursor, idle, migrate, xsettings,
-                  appearance
-  client/         The X keymap and screen capture its binaries share
-  gordian_knot/   x11_lock (the holder; never draws), window (the
-                  renderer's X window), decoder, daemon (idle and
-                  lock-before-suspend), inhibit (logind's inhibitors)
-  medusa/         The overlay as an override-redirect window, the pin,
-                  the CLIPBOARD holder
-  gnosis/         The browser in an X window, its corners through SHAPE
-  abraxas/        Gamma through RandR
-  cherrypie/      The X11 backend: placement and learning on X
-
-wayland/
-  demiurge/       The compositor: wm, render, input, focus, layer
-                  (wlr-layer-shell), capture (ext-image-copy-capture),
-                  xwm (XWayland), policy (cherrypie), cycle, titlebar,
-                  tag_menu, drag, idle, ime, activation, color, gamma,
-                  steam, bar, cursor, dsr
-    screen/       The real screen: libseat, udev, DRM, libinput
-    window/       The test window (winit)
-  client/         The keyboard (xkbcommon, key repeat), drawing into
-                  wl_shm, the event loop, screen capture
-  gordian_knot/   wl_lock (ext-session-lock)
-  medusa/         The overlay on each monitor's overlay layer, the pin,
-                  the clipboard holder (ext-data-control)
-  gnosis/         The browser in an xdg toplevel
-  abraxas/        Gamma through wlr-gamma-control
-  cherrypie/      The API with no X connection
+core/                 Each component's library, everything but its binary
+  demiurge/           The config, actions and keys, the layout, monitors, the
+                      most-recently-used ring, the bar's painter, title bars,
+                      menus, drags, the run prompt, notifications, the
+                      spawner, the clock, the session, XSETTINGS, journald, a
+                      directory watch and torrentius, the Cairo and Pango
+                      drawing core
+  gordian_knot/       PAM through inline FFI, privilege separation, the
+                      password page, keys, the renderer and its sandbox, the
+                      VT lock and its warden, greetd and the greeter
+  medusa/             The frozen desktop, the selection, the annotation tools
+  gnosis/             The back, the view, listing and scanning, sort keys,
+                      the Latin collation table, places, drives, MIME types,
+                      icons, SVGs, thumbnails, file jobs, the trash, the
+                      clipboard and sublimation's C interface
+  abraxas/            The solar ephemeris, the sigmoid, the blackbody ramp,
+                      the config, the io_uring loop and its sandbox
+  cherrypie/          Rules, learning, memory, placement, the API, its server
+                      and the compositor's client
+crates/               The binaries
+  demiurge/           The compositor: Windows, rendering, input, focus,
+                      layer-shell, capture, XWayland's window manager, policy,
+                      Alt+Tab, the tag and system menus, the session's
+                      actions, the lock's policy, idle, input methods,
+                      activation, color, gamma, Steam Input, the bar, the
+                      cursor, DSR and reload
+    screen/           The real screen: libseat, udev, DRM, libinput
+    window/           The test window (winit)
+  client/             What the Wayland programs share: The keyboard through
+                      xkbcommon with key repeat, drawing into wl_shm, the
+                      event loop, screen capture
+  gordian_knot/       The session lock's holder under ext-session-lock
+  medusa/             The overlay on every monitor, the pin, the clipboard
+                      holder
+  gnosis/             The window over the back
+  abraxas/            Gamma through wlr-gamma-control
+  cherrypie/          The daemon on the Wayland display's socket
+contrib/              The PKGBUILD, greetd's config, the systemd units
+assets/               Tux as the bar draws him
+tests/                The suite and its QEMU guest
 ```
 
-Each crate's tests sit in its own `tests/`: core's unit-level suites, the
-X11 window manager's integration tests under Xephyr (MEDUSA and GNOSIS
-end to end among them), demiurge-wl's protocol suite, and
-`tests/qemu/` for everything that needs the guest.
+## Installation
 
-## Dependencies
-
-```toml
-# Both stacks
-cairo-rs = { version = "0.20", features = ["png"] }
-pangocairo = "0.20"
-pango = "0.20"
-serde = { version = "1", features = ["derive"] }
-toml = "0.8"
-libc = "0.2"
-zbus = "4"                      # GNOSIS's drives, X11 GORDIAN KNOT's inhibitors
-xkbcommon = "0.8"               # The locks' and the Wayland binaries' keys
-
-# X11
-x11rb = { version = "0.13", features = ["randr", "render", "xkb", "screensaver"] }
-
-# Wayland
-smithay = "0.7"                 # Pinned to upstream's 253c1545 (Cargo.toml)
-smithay-client-toolkit = { version = "0.19", default-features = false }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-```
-
-No Qt. No GTK. No PAM helper crate (inline FFI).
-
-## GORDIAN KNOT
-
-The X11 binary:
+Arch Linux, with rustc 1.85 or later (Rust 2024 edition).
 
 ```
-gordian_knot                 # Auto: The VT lock; --x11 only if no VT can be taken
-gordian_knot --vt            # Force the VT lock on a fresh /dev/ttyN
-gordian_knot --x11           # Force the X11 in-session lock
-gordian_knot --daemon        # Idle + lock-before-suspend watcher (demiurge starts it)
-gordian_knot --login         # greetd greeter inside cage; the TTY greeter with
-                             #   no Wayland display
-gordian_knot --check-config  # Parse [gordian_knot] and exit 0/1
-gordian_knot --no-sandbox    # Skip the renderer's seccomp + landlock (debug only)
+./install.py              # build and install, with greetd and the greeter
+./install.py --tty        # leave the login on the TTY
+./install.py -y           # answer yes to every prompt
+./install.py deps         # what the build and the session need, with the pacman line for what is missing
+./install.py status       # what is installed
+./install.py update       # rebuild and reinstall where the source changed
+./install.py uninstall    # remove DEMIURGE, keeping the config
 ```
 
-The Wayland binary:
+The installer puts the binaries in `/usr/local/lib/demiurge/bin`, with `gordian_knot` setuid root and `demiurge` linked into `/usr/local/bin`, and installs the PAM file, the session's entry, GNOSIS's desktop entry and the session's systemd user units. It sets greetd up to run the greeter, so the machine boots to GORDIAN KNOT's login screen, keeping greetd's previous config for the uninstall to restore. Inside `arch-chroot` during an Arch install, `./install.py -y --user NAME` installs for the account that will log in. `contrib/arch/PKGBUILD` builds a package from this checkout instead (`cd contrib/arch && makepkg -si`), under `/usr`; nothing is published to the AUR.
+
+The build needs rust, cmake, pkgconf, git, wayland, libdrm, cairo, pango, librsvg, glib2, libxkbcommon, libinput, seatd, mesa, systemd and PAM. The session needs greetd and cage for the login screen and xorg-xwayland for X11 applications; wireplumber, playerctl, brightnessctl, udisks2 and xdg-utils serve the volume, media and brightness keys, GNOSIS's drives and the files it opens. GNOSIS builds sublimation with cmake from the montauk checkout beside this one, or the one `MONTAUK_DIR` names; with neither, the installer clones it into `~/.cache/demiurge/montauk`.
+
+Log in at the greeter, or run `demiurge` from a VT. `demiurge -c PATH` runs on another config, and `demiurge --check-config` checks one without starting anything. The compositor's environment takes `RUST_LOG` (its log's filter, `info` by default), `DEMIURGE_NO_XWAYLAND` (no XWayland), `DEMIURGE_AUTOSPAWN` (a command run once the compositor is up) and `DEMIURGE_ANY_LOCKER`, which offers the session lock to every client, for the tests whose own connection locks.
+
+## Testing
+
+Every test runs in a QEMU guest and none on the host: On the host, cargo's runner turns test binaries away (`.cargo/config.toml`). No test code lives under any `src/`; each crate's tests drive it from its `tests/`.
 
 ```
-gordian_knot                 # Lock this session (ext-session-lock-v1); also --wl
-gordian_knot --vt            # The VT lock, as on X11
-gordian_knot --login         # greetd greeter inside cage; the TTY greeter with
-                             #   no Wayland display
-gordian_knot --check-config  # Parse [gordian_knot] and exit 0/1
+tests/qemu/guest.py provision    # once: the guest's disk
+python3 tests/suite.py           # every stage
+python3 tests/suite.py cargo gk  # the stages named
 ```
 
-One credential surface, three states: login / lock / idle-watch. The
-SYSTEM + USER panels, the keypress state machine, and the
-[appearance].accent theming are shared; login and lock match by
-construction. The states differ only in: prompt for username (login
-yes, lock no), auth backend (login delegates to greetd, lock calls PAM
-directly), and success action (login starts a session, lock unlocks).
+Each stage boots a fresh guest:
 
-### Login screen (`--login`)
+| Stage | Runs |
+|---|---|
+| `cargo` | The 564 tests of 57 test targets, built on the host and run in the guest, which sees the tree and the build directory read-only over 9p |
+| `gk` | The VT lock, through 7 tests |
+| `demiurge` | 82 tests on a virtio-gpu with two heads, keys sent through QMP and each head read back through its screendump: The protocols, XWayland's windows, the clipboard, monitors plugged and pulled, the session lock and GORDIAN KNOT, MEDUSA, GNOSIS and cherrypie |
+| `greeter` | greetd, cage and the greeter, through a login |
+| `install` | The installer, through a login at the greeter it sets up |
+| `package` | The PKGBUILD: makepkg, namcap, `pacman -U`, a login and `pacman -R` |
 
-`gordian_knot --login` is a greetd greeter, replacing
-`lightdm` + `lightdm-gtk-greeter` (and the GTK theme they needed to
-draw the login box). It reads `$GREETD_SOCK`, asks for the username
-and whatever greetd's PAM asks next, and delegates authentication to
-greetd; a wrong password shows greetd's error and asks again. Either
-stack's binary draws the lock's SYSTEM and USER panels fullscreen inside
-cage, a tiny kiosk Wayland compositor and greetd's usual companion,
-whatever session it then starts; with no Wayland display it is the TTY
-greeter.
+`-p PACKAGE` and `--test TARGET` narrow the cargo stage, `-k NAME` runs the tests whose name contains NAME in the `cargo`, `gk` and `demiurge` stages, and `--renders DIR` keeps what the cargo tests draw as PNGs. The guest drivers take `--montauk ARGS --montauk-out FILE`, which runs the host's montauk in the guest for the length of a stage and brings its capture back: The seccomp counts above were measured that way. The suite needs KVM, QEMU and OpenSSH on the host and no root.
 
-```
-pacman -S greetd cage
-<stack>/install.py --greetd          # or by hand:
-cp contrib/greetd/config.toml /etc/greetd/config.toml
-systemctl enable greetd.service
-systemctl disable lightdm.service    # if migrating
-```
+## Known Limitations
 
-`contrib/greetd/config.toml` names the greeter and nothing else. What
-greetd starts on a successful login is `[gordian_knot].session_cmd` and
-`session_env`, which greetd's `greeter` user normally leaves unset: Each
-stack's greeter then starts its own stack's session.
+- DEMIURGE locks the session before its own sleep action but not before a suspend started elsewhere, and it does not honor logind's idle inhibitors.
+- DEMIURGE drives one GPU, the one it booted on.
+- `abraxas --reset` clears the override but cannot restore the gamma while the daemon holds it; stopping `abraxas.service` restores it.
+- ABRAXAS rereads its config when it is written in place, not when an editor renames a new file over it.
 
-```toml
-[gordian_knot]
-#   The X11 stack's greeter:
-# session_cmd = ["startx", "/usr/local/bin/demiurge"]
-# session_env = ["XDG_SESSION_TYPE=x11", "OZONE_PLATFORM=x11"]
-#
-#   The Wayland stack's:
-# session_cmd = ["/usr/local/bin/demiurge-wl-tty"]
-# session_env = ["XDG_SESSION_TYPE=wayland"]
-```
+## Attribution
 
-`OZONE_PLATFORM` is set for X11 because the greetd path never touches the
-xsessions entry or the `demiurge.service` user unit that otherwise carry
-it.
+- MEDUSA's interaction design is flameshot's, credited in its source; MEDUSA is an implementation of its own and shares none of flameshot's code.
+- ABRAXAS's blackbody whitepoints come from Ingo Thies's data (2013) and the redshift project.
+- sublimation is montauk's, built from its checkout and not copied here.
+- Tux in the bar is traced from the black-and-white Tux of [garrett/Tux](https://github.com/garrett/Tux), which is in the public domain (CC0 1.0). Tux was drawn by Larry Ewing (lewing@isc.tamu.edu) with The GIMP, redrawn in vector by Garrett LeSage with Inkscape and refined by IFo Hancroft. `assets/tux.svg` carries the same credit.
 
-### How the lock is built
+## References
 
-The binary is setuid-root, and each mode settles its privilege first.
+[1] J. Meeus. *Astronomical Algorithms*, 2nd edition. Willmann-Bell, 1998.
 
-- The lock HOLDER (X11 and VT) becomes root fully, real uid included, so
-  the user's own processes cannot signal it; it is undumpable, has no
-  core limit and sits at `oom_score_adj -1000`. It holds the grab or the
-  VT, decodes keys (X11 through xkbcommon with the server's layout, so
-  Caps Lock, AltGr, keypad digits and non-ASCII passwords work) and never
-  draws or loads a font.
-- PAM runs in a forked child per attempt, so a crashing module costs one
-  attempt, not the lock. PAM's own messages are shown, pam_faillock's
-  lockout notice among them. Nothing that runs PAM sets
-  `PR_SET_NO_NEW_PRIVS`, which would make the kernel ignore
-  `unix_chkpwd`'s setuid bit and reject every password.
-- The password lives in one page mapped once: `mlock`ed,
-  `MADV_DONTDUMP`, wiped with `explicit_bzero` after every attempt.
-- The X11 RENDERER is a separate child: The holder re-execs it as the
-  user with `PR_SET_NO_NEW_PRIVS`, and it learns only how many characters
-  were typed. Each panel is a small persistent surface pushed with a
-  checked `put_image`, so no screen size can exceed the server's request
-  limit. After its first accepted frame it sandboxes itself, landlock
-  (read-only fonts, `/etc`, `/usr`, `/proc`) and seccomp (no exec, no
-  fork; an unlisted syscall is refused with `EPERM` and logged, never a
-  kill). If it dies, the holder keeps the grab and restarts it.
-- The holder takes the grab only once the renderer reports its first
-  frame accepted: A locker that cannot show its prompt never holds
-  input.
-- A session lock takes a VT: A fresh console with switching locked
-  (`VT_LOCKSWITCH`), so X, no longer on the active VT, receives no input
-  and no X client can watch the password. The same renderer draws the
-  same panels into `/dev/fb0` (32-bit XRGB) with the console in graphics
-  mode, sandboxed the same way; without such a framebuffer the VT shows a
-  text prompt. The holder reads keys from the tty. The in-X lock is the
-  fallback only where no VT can be taken (a nested or remote X server).
-- `VT_LOCKSWITCH` outlives the process that set it, so before setting it
-  the holder forks a warden: Root, in a session of its own, deaf to
-  hangups and terminal signals, on a pipe from the holder. An unlock
-  tells it the holder is done. If the holder dies instead, the warden
-  gives the console back (text mode, switching unlocked, X's VT active,
-  the taken VT freed) and locks the session again in X, so a dead holder
-  neither strands the machine nor leaves it open.
-- The VT lock opens `/dev/tty0` for its ioctls (falling back to
-  `/dev/console`, a serial port wherever `console=ttyS0`).
+[2] Unicode Technical Standard #10, *Unicode Collation Algorithm*. The Unicode Consortium.
 
-The daemon runs as the user. It spawns the locker past the idle
-threshold, never a second while one lives, honors logind "idle"
-inhibitors (video playback, fullscreen games), and holds a logind sleep
-delay inhibitor: On suspend it locks, waits for the locker to report the
-lock is up, then lets the machine sleep.
+## License
 
-Every test that grabs input, takes a VT, runs PAM or runs setuid runs in
-a QEMU guest only, never on the host: `tests/qemu/guest.py provision`
-once, then `tests/qemu/guest.py test`.
-
-## Known limitations
-
-- No Alt+Tab overlay on the X11 stack (functional cycling only, no
-  thumbnail preview); demiurge-wl draws one.
-- GORDIAN KNOT's in-X lock (`--x11`, and the fallback where no VT can be
-  taken) cannot hide typing from other X clients: With the grab held, any
-  client selecting XInput2 raw key events still sees every key (measured
-  in the QEMU suite: 6 of 6). The session lock takes a VT and gives X no
-  input at all: Against a real Xorg on vt1 in QEMU, a spy counted 7 of 7
-  keys typed with X active and 0 of the password typed into the lock.
+GPL-2.0-only. Copyright (c) 2026 Will Clingan.

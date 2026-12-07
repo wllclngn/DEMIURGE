@@ -1,14 +1,12 @@
 //! Configuration, override state, and path resolution.
 //!
 //! TOML config with a [location] section, written on first run from the
-//! system timezone's coordinates. JSON override and weather cache via serde.
+//! system timezone's coordinates. JSON override via serde.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-
-use crate::{WEATHER_REFRESH_SEC, now_epoch};
 
 const ZONE_TABLES: &[&str] = &[
     "/usr/share/zoneinfo/zone1970.tab",
@@ -20,9 +18,7 @@ const ZONE_TABLES: &[&str] = &[
 pub struct Paths {
     pub config_file: PathBuf,
     pub legacy_ini: PathBuf,
-    pub cache_file: PathBuf,
     pub override_file: PathBuf,
-    pub zipdb_file: PathBuf,
     pub pid_file: PathBuf,
 }
 
@@ -41,9 +37,7 @@ impl Paths {
         Self {
             config_file: config_dir.join("config.toml"),
             legacy_ini: config_dir.join("config.ini"),
-            cache_file: config_dir.join("weather_cache.json"),
             override_file: config_dir.join("override.json"),
-            zipdb_file: config_dir.join("us_zipcodes.bin"),
             pid_file: config_dir.join("daemon.pid"),
         }
     }
@@ -80,16 +74,6 @@ struct ConfigToml {
 struct LocationToml {
     latitude: f64,
     longitude: f64,
-}
-
-/// Cached weather data
-pub struct WeatherData {
-    pub cloud_cover: i32,
-    pub forecast: String,
-    pub temperature: f64,
-    pub is_day: bool,
-    pub fetched_at: i64,
-    pub has_error: bool,
 }
 
 /// Manual override state
@@ -190,8 +174,7 @@ fn write_config(paths: &Paths, loc: Location, note: &str) -> Result<(), io::Erro
     let content = format!(
         "# ABRAXAS configuration.\n\
          # {}\n\
-         # Edit the coordinates, or run `abraxas --set-location ZIP` or\n\
-         # `abraxas --set-location LAT,LON`.\n\
+         # Edit the coordinates, or run `abraxas --set-location LAT,LON`.\n\
          \n\
          [location]\n\
          latitude = {:.6}\n\
@@ -327,79 +310,6 @@ pub fn save_override(paths: &Paths, ovr: &OverrideState) -> Result<(), io::Error
 /// Clear override file
 pub fn clear_override(paths: &Paths) {
     let _ = fs::remove_file(&paths.override_file);
-}
-
-/// JSON structure for weather cache (serde)
-#[derive(Serialize, Deserialize)]
-struct WeatherCacheJson {
-    cloud_cover: i32,
-    #[serde(default)]
-    forecast: String,
-    #[serde(default)]
-    temperature: f64,
-    #[serde(default)]
-    is_day: bool,
-    #[serde(default)]
-    fetched_at: i64,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// Load weather cache from JSON
-pub fn load_weather_cache(paths: &Paths) -> Option<WeatherData> {
-    let content = fs::read_to_string(&paths.cache_file).ok()?;
-    if content.len() > 8192 {
-        return None;
-    }
-
-    let cached: WeatherCacheJson = serde_json::from_str(&content).ok()?;
-
-    let has_error = cached.error.is_some() || cached.fetched_at == 0;
-
-    Some(WeatherData {
-        cloud_cover: cached.cloud_cover,
-        forecast: cached.forecast,
-        temperature: cached.temperature,
-        is_day: cached.is_day,
-        fetched_at: cached.fetched_at,
-        has_error,
-    })
-}
-
-/// Save weather cache to JSON
-pub fn save_weather_cache(paths: &Paths, wd: &WeatherData) -> Result<(), io::Error> {
-    let cached = if wd.has_error {
-        WeatherCacheJson {
-            cloud_cover: 0,
-            forecast: String::new(),
-            temperature: 0.0,
-            is_day: true,
-            fetched_at: wd.fetched_at,
-            error: Some("fetch failed".to_string()),
-        }
-    } else {
-        WeatherCacheJson {
-            cloud_cover: wd.cloud_cover,
-            forecast: wd.forecast.clone(),
-            temperature: wd.temperature,
-            is_day: wd.is_day,
-            fetched_at: wd.fetched_at,
-            error: None,
-        }
-    };
-
-    let json = serde_json::to_string_pretty(&cached)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    fs::write(&paths.cache_file, json)
-}
-
-/// Check if weather cache needs refresh
-pub fn weather_needs_refresh(wd: &WeatherData) -> bool {
-    if wd.has_error || wd.fetched_at == 0 {
-        return true;
-    }
-    let now = now_epoch();
-    (now - wd.fetched_at) > WEATHER_REFRESH_SEC
 }
 
 /// Check if daemon process is alive via PID file

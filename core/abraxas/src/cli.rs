@@ -3,8 +3,7 @@
 //! Commands:
 //!   --daemon         Run as daemon (default)
 //!   --status         Show current status
-//!   --set-location   Set location (ZIP or lat,lon)
-//!   --refresh        Force weather refresh
+//!   --set-location   Set location (lat,lon)
 //!   --set TEMP [MIN] Manual override to TEMP over MIN minutes
 //!   --resume         Clear manual override
 //!   --reset          Restore gamma and exit
@@ -13,15 +12,13 @@
 use std::process;
 
 use crate::{
-    CLOUD_THRESHOLD, EXIT_CONFIG, SIGMOID_STEEPNESS, TEMP_MAX, TEMP_MIN, config, daemon, gamma, now_epoch, sigmoid,
-    solar, uring, weather, zipdb,
+    EXIT_CONFIG, SIGMOID_STEEPNESS, TEMP_MAX, TEMP_MIN, config, daemon, gamma, now_epoch, sigmoid, solar, uring,
 };
 
 enum Command {
     Daemon,
     Status,
     SetLocation(String),
-    Refresh,
     Set { temp: i32, duration: i32 },
     Resume,
     Reset,
@@ -33,15 +30,14 @@ fn print_usage() {
     eprintln!();
     eprintln!("Usage: abraxas [COMMAND]");
     eprintln!();
-    eprintln!("  --daemon              Run daemon (default)");
-    eprintln!("  --status              Show current status");
-    eprintln!("  --set-location LOC    Set location (ZIP code or LAT,LON)");
-    eprintln!("  --refresh             Force weather refresh");
-    eprintln!("  --set TEMP [MINUTES]  Override to TEMP over MINUTES (default 3)");
-    eprintln!("  --resume              Clear override, resume solar control");
-    eprintln!("  --reset               Restore gamma and exit");
-    eprintln!("  --benchmark           Run nanosecond benchmark");
-    eprintln!("  --help                Show this help");
+    eprintln!("  --daemon                Run daemon (default)");
+    eprintln!("  --status                Show current status");
+    eprintln!("  --set-location LAT,LON  Set location");
+    eprintln!("  --set TEMP [MINUTES]    Override to TEMP over MINUTES (default 3)");
+    eprintln!("  --resume                Clear override, resume solar control");
+    eprintln!("  --reset                 Restore gamma and exit");
+    eprintln!("  --benchmark             Run nanosecond benchmark");
+    eprintln!("  --help                  Show this help");
 }
 
 fn parse_args() -> Command {
@@ -57,13 +53,11 @@ fn parse_args() -> Command {
         "--set-location" | "set-location" => {
             if args.len() < 3 {
                 eprintln!("--set-location requires a location argument");
-                eprintln!("  Example: abraxas --set-location 60614");
                 eprintln!("  Example: abraxas --set-location 41.88,-87.63");
                 process::exit(1);
             }
             Command::SetLocation(args[2].clone())
         }
-        "--refresh" | "refresh" => Command::Refresh,
         "--set" | "set" => {
             if args.len() < 3 {
                 eprintln!("--set requires a temperature argument");
@@ -145,34 +139,21 @@ pub fn main(init: gamma::Init) -> ! {
         Ok(loc) => loc,
         Err(e) => {
             eprintln!("[fatal] config: {}", e);
-            eprintln!("  Fix it, or run: abraxas --set-location 60614");
-            eprintln!("              or: abraxas --set-location 41.88,-87.63");
+            eprintln!("  Fix it, or run: abraxas --set-location 41.88,-87.63");
             process::exit(EXIT_CONFIG);
         }
     };
 
-    weather::init();
-
-    let result = match command {
-        Command::Status => {
-            cmd_status(loc.lat, loc.lon, &paths);
-            0
-        }
-        Command::Refresh => cmd_refresh(loc.lat, loc.lon, &paths),
-        Command::Set { temp, duration } => cmd_set_temp(temp, duration, &paths),
-        Command::Daemon => {
-            daemon::run(loc, &paths, init);
-            0
-        }
+    match command {
+        Command::Status => cmd_status(loc.lat, loc.lon, &paths),
+        Command::Daemon => daemon::run(loc, &paths, init),
         _ => unreachable!(),
-    };
-
-    weather::cleanup();
-    process::exit(result);
+    }
+    process::exit(0);
 }
 
 fn cmd_status(lat: f64, lon: f64, paths: &config::Paths) {
-    println!("ABRAXAS v8.6.0 [Rust]\n");
+    println!("ABRAXAS {}\n", env!("CARGO_PKG_VERSION"));
     println!("Location: {:.4}, {:.4}\n", lat, lon);
 
     let now = chrono_now();
@@ -194,26 +175,6 @@ fn cmd_status(lat: f64, lon: f64, paths: &config::Paths) {
         println!("Sunrise/Sunset: N/A (polar region)");
     }
     println!("Sun elevation: {:.1} degrees\n", sp.elevation);
-
-    // Weather
-    let weather = config::load_weather_cache(paths);
-    if let Some(ref w) = weather {
-        if !w.has_error {
-            println!("Weather: {}", w.forecast);
-            println!("Cloud cover: {}%", w.cloud_cover);
-
-            let ft = local_time(w.fetched_at);
-            println!(
-                "Last updated: {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                ft.year, ft.month, ft.day, ft.hour, ft.min, ft.sec
-            );
-        } else {
-            println!("Weather: Not available");
-        }
-    } else {
-        println!("Weather: Not available");
-    }
-    println!();
 
     // Override status
     let ovr = config::load_override(paths);
@@ -239,12 +200,6 @@ fn cmd_status(lat: f64, lon: f64, paths: &config::Paths) {
         }
     }
 
-    let cloud_dark = weather
-        .as_ref()
-        .map(|w| !w.has_error && w.cloud_cover >= CLOUD_THRESHOLD)
-        .unwrap_or(false);
-    let cloud_factor = if cloud_dark { 1.0 } else { 0.0 };
-
     let (min_from_sunrise, min_to_sunset) = if let Some(ref times) = st {
         (
             (now - times.sunrise) as f64 / 60.0,
@@ -254,78 +209,26 @@ fn cmd_status(lat: f64, lon: f64, paths: &config::Paths) {
         (0.0, 0.0)
     };
 
-    let temp = sigmoid::calculate_solar_temp(min_from_sunrise, min_to_sunset, cloud_factor);
+    let temp = sigmoid::calculate_solar_temp(min_from_sunrise, min_to_sunset);
 
-    println!("Mode: {}", if cloud_dark { "DARK" } else { "CLEAR" });
+    println!("Mode: SOLAR");
     println!("Target temperature: {}K", temp);
 }
 
 fn cmd_set_location(loc_str: &str, paths: &config::Paths) -> i32 {
-    if loc_str.contains(',') {
-        let parts: Vec<&str> = loc_str.split(',').collect();
-        if parts.len() != 2 {
-            eprintln!("Invalid format. Use: LAT,LON (e.g., 41.88,-87.63)");
-            return 1;
-        }
-        let lat: f64 = match parts[0].parse() {
-            Ok(v) => v,
-            Err(_) => {
-                eprintln!("Invalid format. Use: LAT,LON (e.g., 41.88,-87.63)");
-                return 1;
-            }
-        };
-        let lon: f64 = match parts[1].parse() {
-            Ok(v) => v,
-            Err(_) => {
-                eprintln!("Invalid format. Use: LAT,LON (e.g., 41.88,-87.63)");
-                return 1;
-            }
-        };
+    let Some((lat, lon)) = loc_str
+        .split_once(',')
+        .and_then(|(lat, lon)| Some((lat.trim().parse::<f64>().ok()?, lon.trim().parse::<f64>().ok()?)))
+    else {
+        eprintln!("Invalid format. Use: LAT,LON (e.g., 41.88,-87.63)");
+        return 1;
+    };
 
-        if let Err(e) = config::save_location(paths, lat, lon) {
-            eprintln!("Failed to save config: {e}");
-            return 1;
-        }
-        println!("Location set to: {:.4}, {:.4}", lat, lon);
-        return 0;
-    }
-
-    // ZIP code
-    if loc_str.len() != 5 || !loc_str.chars().all(|c| c.is_ascii_digit()) {
-        eprintln!("Invalid ZIP code. Must be 5 digits.");
+    if let Err(e) = config::save_location(paths, lat, lon) {
+        eprintln!("Failed to save config: {e}");
         return 1;
     }
-
-    println!("Looking up ZIP code {}...", loc_str);
-    match zipdb::lookup(&paths.zipdb_file, loc_str) {
-        Some((lat, lon)) => {
-            println!("Found: {} -> {:.4}, {:.4}", loc_str, lat, lon);
-            if let Err(e) = config::save_location(paths, lat as f64, lon as f64) {
-                eprintln!("Failed to save config: {e}");
-                return 1;
-            }
-            println!("Location set to: {:.4}, {:.4}", lat, lon);
-            0
-        }
-        None => {
-            eprintln!("ZIP code {} not found in database.", loc_str);
-            1
-        }
-    }
-}
-
-fn cmd_refresh(lat: f64, lon: f64, paths: &config::Paths) -> i32 {
-    println!("Fetching weather...");
-    let wd = weather::fetch(lat, lon);
-
-    if wd.has_error {
-        eprintln!("Weather fetch failed");
-        return 1;
-    }
-
-    let _ = config::save_weather_cache(paths, &wd);
-    println!("Weather: {}", wd.forecast);
-    println!("Cloud cover: {}%", wd.cloud_cover);
+    println!("Location set to: {:.4}, {:.4}", lat, lon);
     0
 }
 
@@ -390,7 +293,7 @@ fn cmd_reset(paths: &config::Paths, init: gamma::Init) {
 }
 
 fn cmd_benchmark(paths: &config::Paths) {
-    println!("ABRAXAS v8.6.0 [Rust] -- Kernel-grade benchmark");
+    println!("ABRAXAS {} -- Kernel-grade benchmark", env!("CARGO_PKG_VERSION"));
     println!("Clock: CLOCK_MONOTONIC_RAW (hardware TSC)\n");
 
     fn bench_ns() -> u64 {
@@ -439,7 +342,6 @@ fn cmd_benchmark(paths: &config::Paths) {
         std::hint::black_box(sigmoid::calculate_solar_temp(
             std::hint::black_box(120.0),
             std::hint::black_box(300.0),
-            std::hint::black_box(0.0),
         ));
     }
     let elapsed = bench_ns() - start;
@@ -465,15 +367,6 @@ fn cmd_benchmark(paths: &config::Paths) {
     }
     let elapsed = bench_ns() - start;
     println!("  config_load_override()     {:>8} us  ({} ns/call, {} calls)",
-        elapsed / 1000, elapsed / N, N);
-
-    // config_load_weather_cache
-    let start = bench_ns();
-    for _ in 0..N {
-        let _ = config::load_weather_cache(paths);
-    }
-    let elapsed = bench_ns() - start;
-    println!("  config_load_weather_cache(){:>8} us  ({} ns/call, {} calls)",
         elapsed / 1000, elapsed / N, N);
 
     // io_uring setup + teardown

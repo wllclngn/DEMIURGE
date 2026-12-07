@@ -14,6 +14,8 @@ const LIGHT_IDLE: (f64, f64, f64) = (0.36, 0.36, 0.36);
 // The title stays clear of the lights on both sides, so it centers on the
 // window.
 const TITLE_INSET: f64 = 76.0;
+/// The room the lights take at the left of whatever carries them.
+pub const LIGHTS_W: f64 = TITLE_INSET;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Light {
@@ -38,17 +40,7 @@ pub fn draw(cr: &cairo::Context, layout: &pango::Layout, w: f64, title: &str, ac
     cr.rectangle(0.0, h - 1.0, w, 1.0);
     let _ = cr.fill();
 
-    let tau = std::f64::consts::PI * 2.0;
-    for (&cx, &color) in LIGHT_X.iter().zip(LIGHT_COLORS.iter()) {
-        let (r, g, b) = if active { color } else { LIGHT_IDLE };
-        cr.arc(cx, LIGHT_Y, LIGHT_R, 0.0, tau);
-        cr.set_source_rgb(r, g, b);
-        let _ = cr.fill();
-        cr.arc(cx, LIGHT_Y, LIGHT_R, 0.0, tau);
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.18);
-        cr.set_line_width(1.0);
-        let _ = cr.stroke();
-    }
+    draw_lights(cr, LIGHT_Y, active);
 
     let room = w - TITLE_INSET * 2.0;
     if room < 1.0 {
@@ -65,10 +57,36 @@ pub fn draw(cr: &cairo::Context, layout: &pango::Layout, w: f64, title: &str, ac
     pangocairo::functions::show_layout(cr, layout);
 }
 
+/// The three lights alone, their centers on the line `cy`: For a strip
+/// that carries them among its own controls.
+pub fn draw_lights(cr: &cairo::Context, cy: f64, active: bool) {
+    let tau = std::f64::consts::PI * 2.0;
+    for (&cx, &color) in LIGHT_X.iter().zip(LIGHT_COLORS.iter()) {
+        let (r, g, b) = if active { color } else { LIGHT_IDLE };
+        cr.arc(cx, cy, LIGHT_R, 0.0, tau);
+        cr.set_source_rgb(r, g, b);
+        let _ = cr.fill();
+        cr.arc(cx, cy, LIGHT_R, 0.0, tau);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.18);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    }
+}
+
 // The light under a point in the bar's own coordinates, with a little slack
 // around each circle.
 pub fn light_at(x: f64, y: f64) -> Option<Light> {
+    light_on(x, y, LIGHT_Y)
+}
+
+/// How far from the left a light's center is.
+pub fn light_x(light: Light) -> f64 {
+    LIGHT_X[light as usize]
+}
+
+/// The light under a point where the lights' centers are on the line `cy`.
+pub fn light_on(x: f64, y: f64, cy: f64) -> Option<Light> {
     let reach = (LIGHT_R + 1.5) * (LIGHT_R + 1.5);
-    let hit = LIGHT_X.iter().position(|&cx| (x - cx) * (x - cx) + (y - LIGHT_Y) * (y - LIGHT_Y) <= reach)?;
+    let hit = LIGHT_X.iter().position(|&cx| (x - cx) * (x - cx) + (y - cy) * (y - cy) <= reach)?;
     Some([Light::Close, Light::Minimize, Light::Zoom][hit])
 }

@@ -1,8 +1,8 @@
-// The window manager's half of the window-policy API (api.rs), shared by
-// DEMIURGE's X11 and Wayland stacks: Before a window maps, ask cherrypie
-// where it goes. The socket and a reply-deadline timer sit in the caller's
-// event loop; nothing here blocks. No cherrypie, or no answer within
-// REPLY_WITHIN, and the window maps with the caller's own default.
+// The compositor's half of the window-policy API (api.rs): Before a window
+// maps, ask cherrypie where it goes. The socket and a reply-deadline timer
+// sit in the caller's event loop; nothing here blocks. No cherrypie, or no
+// answer within REPLY_WITHIN, and the window maps with the caller's own
+// default.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -108,10 +108,6 @@ impl Policy {
     pub fn forget(&mut self, window: u32) {
         self.waiting.retain(|w| w.window != window);
         self.arm();
-    }
-
-    pub fn is_waiting(&self, window: u32) -> bool {
-        self.waiting.iter().any(|w| w.window == window)
     }
 
     // Read what the socket holds. Returns the windows whose answers arrived;

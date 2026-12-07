@@ -1,6 +1,5 @@
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -28,10 +27,6 @@ fn stream_header_is_seven_lines() {
 
 #[test]
 fn lines_written_to_the_stream_reach_the_journal() {
-    if !Path::new("/run/systemd/journal/stdout").exists() {
-        eprintln!("journald stream socket absent; skipping");
-        return;
-    }
     let id = format!("demiurge-journal-test-{}", std::process::id());
     let marker = format!("marker {}", std::process::id());
     {

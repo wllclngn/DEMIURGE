@@ -1,30 +1,17 @@
-// Cyclical most-recently-used ring, generic over the window-id type so
-// it works for both X11 (W = x11rb's Window, a u32 alias) and Wayland
-// (W = whatever id we mint for managed surfaces).
+// Cyclical most-recently-used ring, generic over the window-id type
+// (demiurge's is the id it mints for each window).
 //
 // Each ring holds focusable windows in most-recently-used order with
 // position 0 = current focus; each window appears exactly once.
 //
-// Cycling: while CycleState is held by the WM, the keyboard is grabbed
-// (X11) or the keymap is in cycle mode (Wayland) and `index` points at
-// the currently-raised cycle target within `candidates`. The ring is
-// NOT reordered during cycling; the selection is committed on modifier
-// release by promoting candidates[index] via on_focus.
-//
-// Two scopes:
-//   CycleScope::Tag -- candidates restricted to a single tag (the
-//                      focused monitor's active tag). Drives Alt+Tab.
-//   CycleScope::All -- candidates = full ring. Drives Super+Tab
-//                      (cross-tag cycling; tag switch happens as
-//                      needed in the per-protocol focus_target).
+// Cycling: while the compositor holds a CycleState, the keymap is in
+// cycle mode and `index` points at the currently-raised cycle target
+// within `candidates`: The focused monitor's active tag's windows for
+// Alt+Tab, the full ring for Super+Tab. The ring is NOT reordered during
+// cycling; the selection is committed on modifier release by promoting
+// candidates[index] via on_focus.
 
 use std::ops::Deref;
-
-#[derive(Debug, Clone, Copy)]
-pub enum CycleScope {
-    Tag,
-    All,
-}
 
 #[derive(Debug)]
 pub struct CycleState<W> {
@@ -73,6 +60,14 @@ impl<W: Copy + Eq> MruRing<W> {
     pub fn on_focus(&mut self, w: W) {
         self.items.retain(|&x| x != w);
         self.items.insert(0, w);
+    }
+
+    /// A window opened: At the ring's end, where it is not in the ring
+    /// already, so that focus alone brings a window to the front.
+    pub fn on_open(&mut self, w: W) {
+        if !self.items.contains(&w) {
+            self.items.push(w);
+        }
     }
 
     /// Window destroyed: remove from ring.

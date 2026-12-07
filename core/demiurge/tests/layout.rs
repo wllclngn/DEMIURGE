@@ -1,3 +1,4 @@
+use demiurge_core::Layout;
 use demiurge_core::layout::tile;
 
 const AREA: (i32, i32, u32, u32) = (0, 40, 2560, 1400);
@@ -22,4 +23,29 @@ fn the_last_slice_takes_what_the_division_leaves() {
     let heights: Vec<u32> = tiles[1..].iter().map(|t| t.3).collect();
     assert_eq!(heights, vec![333, 333, 334]);
     assert_eq!(tiles[3].1, 666);
+}
+
+#[test]
+fn layout_next_cycles() {
+    assert_eq!(Layout::Floating.next(), Layout::Tile);
+    assert_eq!(Layout::Tile.next(), Layout::Monocle);
+    assert_eq!(Layout::Monocle.next(), Layout::Floating);
+}
+
+#[test]
+fn layout_full_cycle() {
+    let mut l = Layout::Floating;
+    l = l.next(); // Tile
+    l = l.next(); // Monocle
+    l = l.next(); // Floating
+    assert_eq!(l, Layout::Floating);
+}
+
+#[test]
+fn layout_from_str() {
+    assert_eq!(Layout::from_str("floating"), Layout::Floating);
+    assert_eq!(Layout::from_str("tile"), Layout::Tile);
+    assert_eq!(Layout::from_str("monocle"), Layout::Monocle);
+    assert_eq!(Layout::from_str("unknown"), Layout::Floating);
+    assert_eq!(Layout::from_str(""), Layout::Floating);
 }

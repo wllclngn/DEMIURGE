@@ -1,0 +1,15 @@
+[package]
+name = "abraxas"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+
+[[bin]]
+name = "abraxas"
+path = "src/main.rs"
+
+[dependencies]
+abraxas-core = { path = "../../core/abraxas" }
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

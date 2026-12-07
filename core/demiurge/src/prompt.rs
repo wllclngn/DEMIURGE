@@ -1,6 +1,6 @@
 // The run prompt: What is typed into the bar after the run_prompt bind, its
-// cursor and the executable on PATH it would complete to. Both stacks feed
-// it keysyms and draw it; Enter hands back the command to run.
+// cursor and the executable on PATH it would complete to. The compositor
+// feeds it keysyms and draws it; Enter hands back the command to run.
 
 use std::os::unix::fs::PermissionsExt;
 

@@ -1,0 +1,4 @@
+# DEMIURGE's tests run in the QEMU guest alone: tests/suite.py. cargo runs a
+# test binary on the host through this runner, which turns it away.
+[target.'cfg(all())']
+runner = "tests/host_runner.py"

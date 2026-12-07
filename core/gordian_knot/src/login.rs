@@ -23,42 +23,51 @@
 // greetd provides.
 //
 // The session command (what to start on success) comes from
-// [gordian_knot].session_cmd, else it is the stack's own: Each binary's
-// greeter starts its stack's session.
+// [gordian_knot].session_cmd, else it is DEMIURGE's own: The compositor
+// beside the greeter in its directory, wherever DEMIURGE is installed.
 
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::path::Path;
 
 use crate::greetd::{AuthMessageType, Client, ErrorType, Request, Response};
 use crate::vt;
 
 pub struct LoginConfig {
-    /// Command to launch on successful auth (e.g., ["startx",
-    /// "/usr/local/bin/demiurge"]). From [gordian_knot].session_cmd.
+    /// Command to launch on successful auth (e.g.,
+    /// ["/usr/local/lib/demiurge/bin/demiurge"]). From
+    /// [gordian_knot].session_cmd.
     pub session_cmd: Vec<String>,
     /// Environment overrides to set in the session (e.g.,
     /// ["XDG_SESSION_TYPE=wayland"]).
     pub session_env: Vec<String>,
 }
 
-/// The session the X11 binary's greeter starts unless [gordian_knot] names
-/// another. OZONE_PLATFORM rides along because the greetd path never
-/// touches the xsessions entry or the demiurge.service user unit that
-/// otherwise carry it -- without it, Chromium / Electron children launched
-/// from a greetd login try Wayland and exit.
-pub const X11_SESSION: (&[&str], &[&str]) =
-    (&["startx", "/usr/local/bin/demiurge"], &["XDG_SESSION_TYPE=x11", "OZONE_PLATFORM=x11"]);
-/// The Wayland binary's.
-pub const WAYLAND_SESSION: (&[&str], &[&str]) = (&["/usr/local/bin/demiurge-wl-tty"], &["XDG_SESSION_TYPE=wayland"]);
+/// A session as the greeter starts it: The compositor `wm`, named as it
+/// sits in the greeter's directory, and `env`.
+pub struct Session {
+    pub wm: &'static str,
+    pub env: &'static [&'static str],
+}
+
+/// The session the greeter starts unless [gordian_knot] names another.
+pub const SESSION: Session = Session { wm: "demiurge", env: &["XDG_SESSION_TYPE=wayland"] };
 
 impl LoginConfig {
     /// [gordian_knot]'s session command and environment, each falling back
-    /// to the greeter's stack's `session`.
-    pub fn new(gk: &demiurge_core::config::GordianKnot, session: (&[&str], &[&str])) -> LoginConfig {
-        let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+    /// to `session` beside the running greeter.
+    pub fn new(gk: &demiurge_core::config::GordianKnot, session: &Session) -> LoginConfig {
+        let exe = std::env::current_exe().ok();
+        Self::beside(gk, session, exe.as_deref().and_then(Path::parent))
+    }
+
+    /// `new`, the greeter's directory `dir`; with none, the compositor is
+    /// found on PATH.
+    pub fn beside(gk: &demiurge_core::config::GordianKnot, session: &Session, dir: Option<&Path>) -> LoginConfig {
+        let wm = dir.map_or_else(|| session.wm.to_string(), |d| d.join(session.wm).to_string_lossy().into_owned());
         LoginConfig {
-            session_cmd: gk.session_cmd.clone().unwrap_or_else(|| owned(session.0)),
-            session_env: gk.session_env.clone().unwrap_or_else(|| owned(session.1)),
+            session_cmd: gk.session_cmd.clone().unwrap_or_else(|| vec![wm]),
+            session_env: gk.session_env.clone().unwrap_or_else(|| session.env.iter().map(|s| s.to_string()).collect()),
         }
     }
 }

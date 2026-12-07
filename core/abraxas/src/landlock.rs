@@ -117,19 +117,15 @@ pub fn install_sandbox(config_dir: &str) -> bool {
     // /proc -- read for process info
     add_path_rule(ruleset_fd, "/proc", read_only);
 
-    // /usr -- execute for curl, read for shared libs
-    add_path_rule(ruleset_fd, "/usr", read_only | ACCESS_FS_EXECUTE);
+    // /usr -- read for the timezone and shared libs; nothing executes
+    add_path_rule(ruleset_fd, "/usr", read_only);
 
-    // /etc -- read for timezone, resolver
+    // /etc -- read for timezone
     add_path_rule(ruleset_fd, "/etc", read_only);
 
     // /lib, /lib64 -- shared libraries
     add_path_rule(ruleset_fd, "/lib", read_only);
     add_path_rule(ruleset_fd, "/lib64", read_only);
-
-    // /tmp -- curl temp files
-    add_path_rule(ruleset_fd, "/tmp",
-        ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE | ACCESS_FS_MAKE_REG);
 
     // Enforce
     let ret = unsafe {

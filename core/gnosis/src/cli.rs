@@ -1,4 +1,4 @@
-// GNOSIS's command line, the same on both stacks:
+// GNOSIS's command line:
 //   gnosis [dir]    open at <dir> (default: $HOME, or cwd if HOME unset)
 //   gnosis -h       help
 
@@ -50,16 +50,27 @@ fn print_help() {
          \n\
          usage: gnosis [dir] [-h]\n\
          \n\
-         j/k or Down/Up   move selection\n\
-         l/Right/Enter    descend into dir / open file (xdg-open)\n\
-         h/Left/Backspace go to parent\n\
-         g / G            top / bottom\n\
-         /                type-to-jump filter\n\
-         b                bookmark picker\n\
-         s                sidebar of bookmarks and drives\n\
-         y / p            yank / paste (copy)\n\
-         x / Delete       move to trash\n\
-         .                toggle hidden files\n\
-         q / Esc          quit"
+         Up/Down PgUp/PgDn Home/End  move the cursor and select its row; with\n\
+         \x20                           Shift through it, with Ctrl the cursor alone\n\
+         Ctrl+Space                  the cursor's row in or out of what is selected\n\
+         what a name begins with     to the first name that begins so\n\
+         Enter                       into a folder; a file goes to the opener\n\
+         Backspace / Alt+Left/Right  back / back / forward\n\
+         Alt+Up                      to the parent\n\
+         Ctrl+L, Alt+D or F4         type a path in the address\n\
+         Ctrl+F, Ctrl+E or F3        search\n\
+         Ctrl+A / Escape             select every row / none\n\
+         Ctrl+C / Ctrl+X / Ctrl+V    copy / cut / paste files\n\
+         Delete / Shift+Delete       to the trash / removed for good, once asked\n\
+         F2 / Ctrl+Shift+N           rename / a new folder\n\
+         Shift+F10 or Menu           the menu of the cursor's row\n\
+         Escape, nothing selected    stop the job running\n\
+         Ctrl+H                      show or hide dotfiles\n\
+         F5 or Ctrl+R                read the folder again\n\
+         Ctrl+W                      close\n\
+         \n\
+         A press selects a row, a second opens it, and the right button\n\
+         hangs a menu. [gnosis] in the config: show_hidden, opener, places,\n\
+         columns."
     );
 }

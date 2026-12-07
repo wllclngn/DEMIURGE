@@ -4,7 +4,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::api::{self, Moved, NewWindow, Placement, Rect, Request, Response};
-use crate::backend::{Backend, UnmatchedWindow};
 use crate::config;
 use crate::learn;
 use crate::local_time;
@@ -72,10 +71,8 @@ pub fn setup_signalfd() -> i32 {
     }
 }
 
-// Serve the API on `display`'s socket, and act through `backend` on the
-// windows it reports, when there is one.
+// Serve the API on `display`'s socket.
 pub fn run(
-    backend: Option<Box<dyn Backend>>,
     display: &str,
     config_path: &Path,
     dry_run: bool,
@@ -101,14 +98,9 @@ pub fn run(
         }
     };
 
-    eprintln!(
-        "[cherrypie] daemon started (backend: {}, rules: {}, dry_run: {})",
-        backend.as_ref().map_or("none, the API only", |b| b.name()),
-        compiled.len(),
-        dry_run,
-    );
+    eprintln!("[cherrypie] daemon started (rules: {}, dry_run: {})", compiled.len(), dry_run);
 
-    event_loop(backend.as_deref(), compiled, server, signal_fd, inotify_fd, config_path, dry_run, learn_after);
+    event_loop(compiled, server, signal_fd, inotify_fd, config_path, dry_run, learn_after);
 
     // Cleanup
     if signal_fd >= 0 {
@@ -126,14 +118,11 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
 }
 
 // Indices into the poll set; the API connections follow LISTENER.
-const BACKEND: usize = 0;
-const SIGNALS: usize = 1;
-const INOTIFY: usize = 2;
-const LISTENER: usize = 3;
+const SIGNALS: usize = 0;
+const INOTIFY: usize = 1;
+const LISTENER: usize = 2;
 
-#[allow(clippy::too_many_arguments)]
 fn event_loop(
-    wm: Option<&dyn Backend>,
     mut rules: Vec<CompiledRule>,
     mut server: Option<Server>,
     signal_fd: i32,
@@ -144,17 +133,10 @@ fn event_loop(
 ) {
     let mut pending: Vec<Pending> = Vec::new();
     let mut state = ApiState::default();
-    let backend_fd = wm.map_or(-1, |b| b.connection_fd());
-
-    // Apply rules to windows that already existed at startup
-    if let Some(b) = wm {
-        let unmatched = b.process_events(&rules, dry_run, false);
-        learn_rules(b, &mut rules, &mut pending, unmatched, dry_run);
-    }
 
     loop {
         // poll() skips negative fds, so every slot is always present.
-        let mut fds = vec![pollfd(backend_fd), pollfd(signal_fd), pollfd(inotify_fd)];
+        let mut fds = vec![pollfd(signal_fd), pollfd(inotify_fd)];
         fds.push(pollfd(server.as_ref().map_or(-1, |s| s.listener_fd())));
         if let Some(s) = &server {
             fds.extend(s.conn_fds().into_iter().map(pollfd));
@@ -210,17 +192,7 @@ fn event_loop(
             }
         }
 
-        // Window events. While an API client is connected it places every
-        // window, so the backend only keeps its bookkeeping.
-        if let Some(b) = wm
-            && fds[BACKEND].revents & libc::POLLIN != 0
-        {
-            let passive = server.as_ref().is_some_and(|s| s.connected());
-            let unmatched = b.process_events(&rules, dry_run, passive);
-            learn_rules(b, &mut rules, &mut pending, unmatched, dry_run);
-        }
-
-        persist_lasting(wm, &state, &mut rules, &mut pending, config_path, learn_after);
+        persist_lasting(&state, &mut rules, &mut pending, config_path, learn_after);
     }
 }
 
@@ -276,8 +248,7 @@ fn answer(
 }
 
 // A window no rule matches is learned from only when it is a titled, normal,
-// non-transient, windowed application window; the same test the X11 backend
-// applies.
+// non-transient, windowed application window.
 fn learnable(w: &NewWindow) -> bool {
     !w.class.is_empty() && !w.title.is_empty() && w.window_type == "normal" && !w.transient && !w.fullscreen
 }
@@ -386,10 +357,10 @@ fn remember(
     Ok(())
 }
 
-// Fold the rules into one placement, later rules overriding earlier ones the
-// way the X11 backend applies them in turn. Geometry resolves against the
-// work area of the monitor a rule names, else the window's own monitor; a
-// window asking for fullscreen keeps its geometry.
+// Fold the rules into one placement, later rules overriding earlier ones.
+// Geometry resolves against the work area of the monitor a rule names, else
+// the window's own monitor; a window asking for fullscreen keeps its
+// geometry.
 fn placement(rules: &[&CompiledRule], w: &NewWindow, monitors: &[api::Monitor]) -> Placement {
     let areas: Vec<MonitorGeometry> = monitors
         .iter()
@@ -423,67 +394,10 @@ fn placement(rules: &[&CompiledRule], w: &NewWindow, monitors: &[api::Monitor]) 
     out
 }
 
-// Give each unmatched window class a rule: Apply it to the window now, and
-// hold it in memory (pending) so further windows of the class match it
-// instead of learning again. persist_lasting writes it to the config once a
-// window of the class has stayed open; the inotify reload that append
-// triggers recompiles the same rule.
-fn learn_rules(
-    wm: &dyn Backend,
-    rules: &mut Vec<CompiledRule>,
-    pending: &mut Vec<Pending>,
-    unmatched: Vec<UnmatchedWindow>,
-    dry_run: bool,
-) {
-    if unmatched.is_empty() {
-        return;
-    }
-    let date = learn::today();
-    for w in unmatched {
-        if let Some(rule) = rules
-            .iter()
-            .find(|r| r.matches(&w.class, &w.title, &w.role, &w.process, &w.window_type))
-        {
-            if !dry_run {
-                wm.apply(w.window, rule);
-            }
-            continue;
-        }
-        if let Some(p) = pending.iter_mut().find(|p| p.class == w.class) {
-            wm.apply(w.window, &p.rule);
-            p.windows.push(w.window);
-            continue;
-        }
-        let text = learn::rule_text(&w.class, &date);
-        let rule = match learn::compile(&text) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("[cherrypie] learned rule for '{}' does not compile: {}", w.class, e);
-                continue;
-            }
-        };
-        if dry_run {
-            eprintln!("[cherrypie] [DRY] would learn a rule for class '{}'", w.class);
-            rules.push(rule);
-            continue;
-        }
-        wm.apply(w.window, &rule);
-        pending.push(Pending {
-            class: w.class,
-            text,
-            rule,
-            windows: vec![w.window],
-            since: Instant::now(),
-        });
-    }
-}
-
 // Write each pending rule whose interval has run out, if any window of its
-// class is still open (as the API client last described it, or on the
-// backend's display server); a class whose windows all closed first is
-// dropped.
+// class is still open as the API client last described it; a class whose
+// windows all closed first is dropped.
 fn persist_lasting(
-    wm: Option<&dyn Backend>,
     state: &ApiState,
     rules: &mut Vec<CompiledRule>,
     pending: &mut Vec<Pending>,
@@ -496,7 +410,7 @@ fn persist_lasting(
         .partition(|p| now.duration_since(p.since) >= learn_after);
     *pending = waiting;
     for p in due {
-        if !p.windows.iter().any(|&w| state.live.contains_key(&w) || wm.is_some_and(|b| b.client_alive(w))) {
+        if !p.windows.iter().any(|w| state.live.contains_key(w)) {
             eprintln!("[cherrypie] not learning '{}': no window of it stayed open", p.class);
             continue;
         }
@@ -549,7 +463,9 @@ fn setup_inotify(config_path: &Path) -> i32 {
             return -1;
         }
 
-        let wd = libc::inotify_add_watch(fd, dir_str.as_ptr(), libc::IN_CLOSE_WRITE);
+        // A write in place closes the file; an editor that writes elsewhere
+        // and renames over it only moves one in.
+        let wd = libc::inotify_add_watch(fd, dir_str.as_ptr(), libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO);
         if wd < 0 {
             libc::close(fd);
             return -1;

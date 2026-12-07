@@ -1,7 +1,7 @@
 // The bar's notifications for the volume, brightness and media binds: Each
 // runs its command, then reads the value back as the text the bar shows in
-// place of the focused window's title for NOTIFICATION_TTL_MS. Both stacks
-// share them; each blocks for as long as its commands run.
+// place of the focused window's title for NOTIFICATION_TTL_MS. Each blocks
+// for as long as its commands run.
 
 pub const NOTIFICATION_TTL_MS: u64 = 1500;
 

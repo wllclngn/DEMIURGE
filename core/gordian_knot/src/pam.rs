@@ -12,7 +12,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
 use crate::secret::Secret;
@@ -202,17 +202,41 @@ pub fn authenticate(user: &str, secret: &Secret) -> Attempt {
     Attempt { result, messages }
 }
 
-// Run authenticate in a forked child that reports over a pipe and exits.
-// The child wipes its copy of the password before exiting. A child that
-// dies without reporting is an attempt that failed, not a lock released.
-pub fn authenticate_forked(user: &str, secret: &mut Secret) -> Attempt {
+/// An attempt under way in a forked child, which reports over a pipe and
+/// exits: A lock whose loop must not stop for PAM polls `fd` and takes the
+/// report with `finish` once it can be read.
+pub struct Pending {
+    rd: OwnedFd,
+    pid: libc::pid_t,
+}
+
+impl Pending {
+    /// Readable, or hung up, once the child has reported or died.
+    pub fn fd(&self) -> RawFd {
+        self.rd.as_raw_fd()
+    }
+
+    /// The child's report, waited for. A child that dies without reporting
+    /// is an attempt that failed, not a lock released.
+    pub fn finish(self) -> Attempt {
+        let mut text = String::new();
+        let _ = std::fs::File::from(self.rd).read_to_string(&mut text);
+        let mut status = 0;
+        unsafe { libc::waitpid(self.pid, &mut status, 0) };
+        decode(&text).unwrap_or_else(|| failed("the authentication helper died"))
+    }
+}
+
+/// Start authenticate in a forked child. The child wipes its copy of the
+/// password before exiting; the caller's is its own to wipe.
+pub fn begin(user: &str, secret: &mut Secret) -> Result<Pending, Attempt> {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return failed("pipe for the authentication helper failed");
+        return Err(failed("pipe for the authentication helper failed"));
     }
     let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     match unsafe { libc::fork() } {
-        -1 => failed("fork for the authentication helper failed"),
+        -1 => Err(failed("fork for the authentication helper failed")),
         0 => {
             drop(rd);
             let attempt = authenticate(user, secret);
@@ -222,14 +246,16 @@ pub fn authenticate_forked(user: &str, secret: &mut Secret) -> Attempt {
             drop(out);
             unsafe { libc::_exit(0) };
         }
-        pid => {
-            drop(wr);
-            let mut text = String::new();
-            let _ = std::fs::File::from(rd).read_to_string(&mut text);
-            let mut status = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
-            decode(&text).unwrap_or_else(|| failed("the authentication helper died"))
-        }
+        pid => Ok(Pending { rd, pid }),
+    }
+}
+
+// Run authenticate in a forked child and wait for its report, so a crash
+// inside a PAM module costs one attempt, not the process holding the lock.
+pub fn authenticate_forked(user: &str, secret: &mut Secret) -> Attempt {
+    match begin(user, secret) {
+        Ok(pending) => pending.finish(),
+        Err(attempt) => attempt,
     }
 }
 

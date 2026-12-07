@@ -1,4 +1,4 @@
-// MEDUSA's overlay, as both stacks' binaries show it: The frozen desktop,
+// MEDUSA's overlay: The frozen desktop,
 // the selection over it, the annotation tools and what the keys do, drawn
 // into whatever part of the desktop a surface shows.
 //

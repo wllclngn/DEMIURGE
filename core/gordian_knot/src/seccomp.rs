@@ -1,16 +1,14 @@
 // seccomp-bpf filter for GORDIAN KNOT's UI child, installed after its first
-// accepted frame: By then the X connection, the fonts and the config are
-// already held, so what remains is drawing, sockets and time.
+// accepted frame: By then its framebuffer or buffer is mapped and the fonts
+// and the config are held, so what remains is drawing, the holder's socket,
+// the clock and /proc.
 //
 // Raw BPF + prctl(PR_SET_SECCOMP). No libseccomp.
 //
 // An unlisted syscall TRAPs instead of killing: The child's own SIGSYS
 // handler logs "seccomp: denied syscall N" and returns -EPERM, so a gap in
 // the list degrades one call and leaves a line the QEMU suite fails on,
-// rather than a dead renderer. clone is allowed only with CLONE_THREAD (a
-// thread, never a process); clone3 answers ENOSYS, because its flags sit
-// behind a pointer a filter cannot read, and glibc then falls back to
-// clone. No exec, no fork.
+// rather than a dead renderer. No exec, no fork, no thread.
 //
 // x86_64 only; any other arch is killed outright.
 
@@ -20,96 +18,41 @@ const BPF_RET: u16 = 0x06;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JEQ: u16 = 0x10;
-const BPF_JSET: u16 = 0x40;
 const BPF_K: u16 = 0x00;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
-const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_MODE_FILTER: libc::c_int = 2;
 
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
-const OFFSET_ARG0_LO: u32 = 16;
 
-const NR_CLONE: u32 = 56;
-const NR_CLONE3: u32 = 435;
-const CLONE_THREAD: u32 = 0x0001_0000;
-
-// x86_64 numbers (asm/unistd_64.h): What Cairo, Pango, fontconfig, glib's
-// threads and the x11rb socket need once the child is initialized.
+// x86_64 numbers (asm/unistd_64.h): What the child calls under the filter,
+// as montauk's --trace-syscall-set measured it through the QEMU suites'
+// locks, and what a path they did not take needs, named beside its number.
 const ALLOWED: &[u32] = &[
     0,   // read
-    1,   // write
+    1,   // write: the SIGSYS handler's line, and a drawing error's
     3,   // close
-    5,   // fstat
+    5,   // fstat: FreeType and HarfBuzz opening a fallback font, for a glyph the first frame did not draw
     7,   // poll
-    8,   // lseek
-    9,   // mmap
-    10,  // mprotect
+    9,   // mmap: FreeType and HarfBuzz mapping that font, and malloc's large blocks
     11,  // munmap
     12,  // brk
-    13,  // rt_sigaction
-    14,  // rt_sigprocmask
-    15,  // rt_sigreturn
-    17,  // pread64
-    19,  // readv
-    20,  // writev
-    21,  // access
-    24,  // sched_yield
-    25,  // mremap
-    28,  // madvise
-    35,  // nanosleep
-    39,  // getpid
+    13,  // rt_sigaction: std's SIGSEGV handler restoring the default, so a fault ends the child
+    15,  // rt_sigreturn: the SIGSYS and SIGSEGV handlers' return
     44,  // sendto
     45,  // recvfrom
-    46,  // sendmsg
-    47,  // recvmsg
-    60,  // exit
     63,  // uname
-    72,  // fcntl
-    79,  // getcwd
-    89,  // readlink
-    96,  // gettimeofday
-    102, // getuid
-    104, // getgid
-    107, // geteuid
-    108, // getegid
-    110, // getppid
-    131, // sigaltstack
-    137, // statfs
-    138, // fstatfs
-    157, // prctl (thread names; NO_NEW_PRIVS is already set)
-    186, // gettid
-    202, // futex
-    204, // sched_getaffinity
-    217, // getdents64
-    218, // set_tid_address
-    219, // restart_syscall
-    228, // clock_gettime
-    229, // clock_getres
-    230, // clock_nanosleep
+    72,  // fcntl: FreeType setting that font's descriptor close-on-exec
+    202, // futex: Pango's fontconfig thread, signalled with a match to make and waited on for its sort
+    219, // restart_syscall: a timed poll interrupted by a stop or a freeze
+    228, // clock_gettime: the vDSO's fallback on a clocksource it cannot read
     231, // exit_group
-    232, // epoll_wait
-    233, // epoll_ctl
-    234, // tgkill
     257, // openat
-    262, // newfstatat
-    267, // readlinkat
-    271, // ppoll
-    273, // set_robust_list
-    281, // epoll_pwait
-    290, // eventfd2
-    291, // epoll_create1
-    293, // pipe2
-    302, // prlimit64
-    318, // getrandom
-    324, // membarrier
     332, // statx
-    334, // rseq
-    439, // faccessat2
 ];
 
 #[repr(C)]
@@ -145,12 +88,6 @@ fn program() -> Vec<SockFilter> {
         f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
         f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     }
-    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, NR_CLONE3, 0, 1));
-    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
-    f.push(jump(BPF_JMP | BPF_JEQ | BPF_K, NR_CLONE, 0, 3));
-    f.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
-    f.push(jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 0, 1));
-    f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     f.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
     f
 }

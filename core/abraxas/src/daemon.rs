@@ -2,14 +2,11 @@
 //!
 //! Linux kernel interfaces: io_uring (60s timeout + poll), inotify (config
 //! changes), signalfd (clean shutdown via SIGTERM/SIGINT). Single
-//! io_uring_enter per tick. Gamma control via auto-detected backend.
+//! io_uring_enter per tick. Gamma control through the backend the binary
+//! brings.
 
-use crate::config::{self, Location, Paths, WeatherData};
-use crate::{
-    sigmoid, solar, weather, CLOUD_THRESHOLD, CLOUD_TRANSITION_MIN, TEMP_UPDATE_SEC,
-    SIGMOID_STEEPNESS, now_epoch, landlock, seccomp,
-};
-use crate::weather::FetchState;
+use crate::config::{self, Location, Paths};
+use crate::{sigmoid, solar, TEMP_UPDATE_SEC, now_epoch, landlock, seccomp};
 use crate::gamma;
 use crate::uring::{self, AbraxasRing, KernelTimespec};
 
@@ -27,16 +24,14 @@ const MANUAL_TARGET_SAMPLES: i64 = 36;
 // Atomic event flag bitmask
 const FLAG_TIMER:    u32 = 1 << 0;
 const FLAG_SIGNAL:   u32 = 1 << 1;
-const FLAG_WEATHER:  u32 = 1 << 2;
-const FLAG_OVERRIDE: u32 = 1 << 3;
-const FLAG_CONFIG:   u32 = 1 << 4;
-const FLAG_GAMMA:    u32 = 1 << 5;
+const FLAG_OVERRIDE: u32 = 1 << 2;
+const FLAG_CONFIG:   u32 = 1 << 3;
+const FLAG_GAMMA:    u32 = 1 << 4;
 
 /// Multi-shot poll liveness tracking
 struct PollState {
     inotify: bool,
     signal: bool,
-    weather: bool,
     gamma: bool,
 }
 
@@ -44,7 +39,6 @@ struct PollState {
 struct DaemonState {
     location: Location,
     paths: Paths,
-    weather: Option<WeatherData>,
     gamma: Option<Box<dyn gamma::Gamma>>,
 
     // Manual mode tracking
@@ -59,12 +53,6 @@ struct DaemonState {
     // Last applied temperature
     last_temp: i32,
     last_temp_valid: bool,
-
-    // Cloud cover transition tracking
-    cloud_factor: f64,           // 0.0 = clear, 1.0 = dark
-    cloud_factor_start: f64,     // value when transition started
-    cloud_transition_start: i64, // when transition started (0 = settled)
-    cloud_dark: bool,            // target state (true = toward 1.0)
 }
 
 // --- Linux kernel fd helpers ---
@@ -178,7 +166,7 @@ fn local_time(epoch: i64) -> LocalTime {
 }
 
 /// Calculate solar temperature given current state.
-fn solar_temperature(now: i64, lat: f64, lon: f64, cloud_factor: f64) -> i32 {
+fn solar_temperature(now: i64, lat: f64, lon: f64) -> i32 {
     let st = solar::sunrise_sunset(now, lat, lon);
 
     let (min_from_sunrise, min_to_sunset) = if let Some(ref times) = st {
@@ -190,7 +178,7 @@ fn solar_temperature(now: i64, lat: f64, lon: f64, cloud_factor: f64) -> i32 {
         (0.0, 0.0)
     };
 
-    sigmoid::calculate_solar_temp(min_from_sunrise, min_to_sunset, cloud_factor)
+    sigmoid::calculate_solar_temp(min_from_sunrise, min_to_sunset)
 }
 
 /// Read inotify events from fd, returning flag bits.
@@ -228,12 +216,6 @@ fn process_cqe(
             }
             if !more { polls.inotify = false; }
         }
-        uring::EV_WEATHER => {
-            if cqe.res > 0 {
-                events.fetch_or(FLAG_WEATHER, Ordering::Relaxed);
-            }
-            if !more { polls.weather = false; }
-        }
         uring::EV_GAMMA => {
             if cqe.res > 0 {
                 events.fetch_or(FLAG_GAMMA, Ordering::Relaxed);
@@ -269,11 +251,9 @@ fn event_loop_uring(
         tv_nsec: 0,
     };
 
-    let mut wfs = FetchState::new();
     let mut polls = PollState {
         inotify: false,
         signal: false,
-        weather: false,
         gamma: false,
     };
 
@@ -286,10 +266,6 @@ fn event_loop_uring(
         if signal_fd >= 0 && !polls.signal {
             ring.prep_poll(signal_fd, uring::EV_SIGNAL);
             polls.signal = true;
-        }
-        if wfs.needs_poll() && !polls.weather {
-            ring.prep_poll(wfs.pipe_fd, uring::EV_WEATHER);
-            polls.weather = true;
         }
         if let Some(fd) = state.gamma.as_ref().and_then(|g| g.fd()) {
             if !polls.gamma {
@@ -338,7 +314,6 @@ fn event_loop_uring(
                 }
             }
             eprintln!("\nReceived shutdown signal...");
-            wfs.abort();
             break;
         }
 
@@ -351,7 +326,6 @@ fn event_loop_uring(
                     Ok(false) => {}
                     Err(e) => {
                         eprintln!("[gamma] {}: compositor gone, shutting down", e);
-                        wfs.abort();
                         break;
                     }
                 }
@@ -359,62 +333,6 @@ fn event_loop_uring(
         }
 
         tick(state, flags & FLAG_OVERRIDE != 0, flags & FLAG_CONFIG != 0);
-
-        // Async weather fetch (non-blocking, io_uring integrated)
-        #[cfg(feature = "noaa")]
-        {
-            use crate::weather::{FetchPhase, ReadResult};
-
-            if wfs.phase == FetchPhase::Idle {
-                let needs = if let Some(ref w) = state.weather {
-                    config::weather_needs_refresh(w)
-                } else {
-                    true
-                };
-                if needs {
-                    let lt = local_time(now_epoch());
-                    eprintln!(
-                        "[{:02}:{:02}:{:02}] Starting weather fetch...",
-                        lt.hour, lt.min, lt.sec
-                    );
-                    wfs.start(state.location.lat, state.location.lon);
-                    polls.weather = false; // new pipe_fd needs registration
-                }
-            }
-
-            if flags & FLAG_WEATHER != 0 {
-                match wfs.read_response() {
-                    ReadResult::Pending => {}
-                    ReadResult::NewPipe => {
-                        polls.weather = false; // new pipe_fd needs registration
-                    }
-                    ReadResult::Done(result) => {
-                        polls.weather = false;
-                        match result {
-                            Ok(wd) => {
-                                let _ = config::save_weather_cache(&state.paths, &wd);
-                                eprintln!(
-                                    "  Weather: {} ({}% clouds)",
-                                    wd.forecast, wd.cloud_cover
-                                );
-                                state.weather = Some(wd);
-                            }
-                            Err(_) => {
-                                eprintln!("  Weather fetch failed");
-                                state.weather = Some(WeatherData {
-                                    cloud_cover: 0,
-                                    forecast: "Unknown".to_string(),
-                                    temperature: 0.0,
-                                    is_day: true,
-                                    fetched_at: now_epoch(),
-                                    has_error: true,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -454,18 +372,9 @@ pub fn run(location: Location, paths: &Paths, init: gamma::Init) {
         }
     }
 
-    // Load initial weather
-    let weather = config::load_weather_cache(paths);
-
-    let cloud_dark = weather
-        .as_ref()
-        .map(|w| !w.has_error && w.cloud_cover >= CLOUD_THRESHOLD)
-        .unwrap_or(false);
-
     let mut state = DaemonState {
         location,
         paths: paths.clone(),
-        weather,
         gamma: gamma_state,
         manual_mode: false,
         manual_start_temp: 0,
@@ -476,10 +385,6 @@ pub fn run(location: Location, paths: &Paths, init: gamma::Init) {
         catch_up_check_after: 0,
         last_temp: 0,
         last_temp_valid: false,
-        cloud_factor: if cloud_dark { 1.0 } else { 0.0 },
-        cloud_factor_start: 0.0,
-        cloud_transition_start: 0,
-        cloud_dark,
     };
 
     // Create kernel fds
@@ -512,7 +417,7 @@ pub fn run(location: Location, paths: &Paths, init: gamma::Init) {
 
     // seccomp-bpf syscall whitelist (must be last -- no new syscalls after this)
     if seccomp::install_filter() {
-        eprintln!("[kernel] seccomp: syscall whitelist active (91 syscalls)");
+        eprintln!("[kernel] seccomp: syscall whitelist active ({} syscalls)", seccomp::ALLOWED.len());
     } else {
         eprintln!("[kernel] seccomp: failed to install filter");
     }
@@ -522,9 +427,6 @@ pub fn run(location: Location, paths: &Paths, init: gamma::Init) {
 
     // Apply gamma immediately at startup (force override check)
     tick(&mut state, true, false);
-
-    // Initialize weather subsystem
-    weather::init();
 
     // io_uring event loop (no fallback -- requires kernel >= 5.1)
     let mut ring = match AbraxasRing::init(8) {
@@ -544,7 +446,6 @@ pub fn run(location: Location, paths: &Paths, init: gamma::Init) {
 
     // Clean shutdown
     eprintln!("[abraxas] shutting down...");
-    weather::cleanup();
     if let Some(ref mut g) = state.gamma {
         let _ = g.restore();
     }
@@ -578,7 +479,7 @@ fn recover_override(state: &mut DaemonState) {
     state.manual_start_temp = if ovr.start_temp != 0 {
         ovr.start_temp
     } else {
-        let temp = solar_temperature(now, state.location.lat, state.location.lon, state.cloud_factor);
+        let temp = solar_temperature(now, state.location.lat, state.location.lon);
         // Save start_temp back so subsequent restarts have it
         let updated = config::OverrideState {
             active: true,
@@ -680,33 +581,6 @@ fn tick(state: &mut DaemonState, override_changed: bool, config_changed: bool) {
             }
             Err(e) => eprintln!("[config] keeping current location: {}", e),
         }
-        state.weather = config::load_weather_cache(&state.paths);
-    }
-
-    // Weather refresh is now async via io_uring POLL_ADD in event_loop_uring()
-
-    // Update cloud_factor sigmoid transition
-    let cloud_now = state.weather
-        .as_ref()
-        .map(|w| !w.has_error && w.cloud_cover >= CLOUD_THRESHOLD)
-        .unwrap_or(false);
-    if cloud_now != state.cloud_dark {
-        state.cloud_factor_start = state.cloud_factor;
-        state.cloud_dark = cloud_now;
-        state.cloud_transition_start = now;
-    }
-    if state.cloud_transition_start > 0 {
-        let elapsed_min = (now - state.cloud_transition_start) as f64 / 60.0;
-        let target = if state.cloud_dark { 1.0 } else { 0.0 };
-        if elapsed_min >= CLOUD_TRANSITION_MIN {
-            state.cloud_factor = target;
-            state.cloud_transition_start = 0;
-        } else {
-            let x = 2.0 * (elapsed_min / CLOUD_TRANSITION_MIN) - 1.0;
-            let progress = sigmoid::sigmoid_norm(x, SIGMOID_STEEPNESS);
-            state.cloud_factor = state.cloud_factor_start
-                + (target - state.cloud_factor_start) * progress;
-        }
     }
 
     // Calculate target temperature
@@ -728,7 +602,7 @@ fn tick(state: &mut DaemonState, override_changed: bool, config_changed: bool) {
             && state.catch_up_check_after > 0
             && now >= state.catch_up_check_after
         {
-            let solar = solar_temperature(now, state.location.lat, state.location.lon, state.cloud_factor);
+            let solar = solar_temperature(now, state.location.lat, state.location.lon);
             let darkened = state.manual_start_temp >= state.manual_target_temp;
             let caught_up = if darkened {
                 solar <= state.manual_target_temp
@@ -749,7 +623,7 @@ fn tick(state: &mut DaemonState, override_changed: bool, config_changed: bool) {
             temp
         }
     } else {
-        solar_temperature(now, state.location.lat, state.location.lon, state.cloud_factor)
+        solar_temperature(now, state.location.lat, state.location.lon)
     };
 
     // Apply if changed
@@ -773,10 +647,9 @@ fn tick(state: &mut DaemonState, override_changed: bool, config_changed: bool) {
             }
         } else {
             let sp = solar::position(now, state.location.lat, state.location.lon);
-            let cloud_cover = state.weather.as_ref().map(|w| w.cloud_cover).unwrap_or(0);
             eprintln!(
-                "[{:02}:{:02}:{:02}] Solar: {}K (sun: {:.1}, clouds: {}%)",
-                lt.hour, lt.min, lt.sec, target_temp, sp.elevation, cloud_cover
+                "[{:02}:{:02}:{:02}] Solar: {}K (sun: {:.1})",
+                lt.hour, lt.min, lt.sec, target_temp, sp.elevation
             );
         }
 

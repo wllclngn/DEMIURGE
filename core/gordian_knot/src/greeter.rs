@@ -1,9 +1,8 @@
-// gordian_knot --login, either stack's: The greetd greeter drawn inside
-// cage, greetd's kiosk compositor, whatever session it then starts. The
-// lock's SYSTEM and USER panels fill a fullscreen window, its keys come
-// through xkbcommon and map as the locks' do, and Login carries the
-// conversation with greetd, as the TTY greeter's does. Without a Wayland
-// display it is the TTY greeter.
+// gordian_knot --login: The greetd greeter drawn inside cage, greetd's
+// kiosk compositor. The lock's SYSTEM and USER panels fill a fullscreen
+// window, its keys come through xkbcommon and map as the session lock's
+// do, and Login carries the conversation with greetd, as the TTY
+// greeter's does. Without a Wayland display it is the TTY greeter.
 
 use std::time::Instant;
 
@@ -28,8 +27,8 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
 use demiurge_core::torrentius::PanelRow;
-use wl_client::Next;
-use wl_client::keyboard::Keyboard;
+use demiurge_client::Next;
+use demiurge_client::keyboard::Keyboard;
 
 use crate::greetd::Client;
 use crate::keyinput::{self, KeyAction};
@@ -115,7 +114,7 @@ fn show(login: Login, theme: Theme) -> Result<(), String> {
         dirty: true,
         done: None,
     };
-    wl_client::run(&mut queue, &mut app, &[], |app, qh, _| {
+    demiurge_client::run(&mut queue, &mut app, &[], |app, qh, _| {
         while let Some(key) = app.keyboard.repeat(Instant::now()) {
             app.key(key);
         }
@@ -136,7 +135,7 @@ fn show(login: Login, theme: Theme) -> Result<(), String> {
 }
 
 impl App {
-    fn key(&mut self, key: wl_client::keyboard::Key) {
+    fn key(&mut self, key: demiurge_client::keyboard::Key) {
         match keyinput::action(key.sym, &key.utf8, key.ctrl) {
             KeyAction::Submit => {
                 let typed = String::from_utf8_lossy(self.field.bytes()).into_owned();
@@ -194,7 +193,7 @@ impl App {
         let surface = self.window.wl_surface().clone();
         surface.frame(qh, surface.clone());
         let theme = &self.theme;
-        match wl_client::shm::present(&mut self.pool, &surface, w as i32, h as i32, false, |cr| {
+        match demiurge_client::shm::present(&mut self.pool, &surface, w as i32, h as i32, false, |cr| {
             screen::draw(cr, w, h, theme, &rows)
         }) {
             Ok(buffer) => {

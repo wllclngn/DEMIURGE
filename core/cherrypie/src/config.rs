@@ -76,16 +76,9 @@ pub struct Rule {
     pub monitor: Option<MonitorValue>,
     pub position: Option<PositionValue>,
     pub size: Option<SizeValue>,
-    pub maximize: Option<bool>,
     pub fullscreen: Option<bool>,
-    pub pin: Option<bool>,
-    pub minimize: Option<bool>,
-    pub shade: Option<bool>,
     pub above: Option<bool>,
-    pub below: Option<bool>,
-    pub decorate: Option<bool>,
     pub focus: Option<bool>,
-    pub opacity: Option<f64>,
 
     // Window memory: Where the user leaves a matching window is written back
     // into this rule. Learned rules remember unless this says false.
