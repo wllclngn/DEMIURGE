@@ -32,10 +32,6 @@
 //   x11-probe withdraw RRGGBB      the color window, withdrawn on a key
 //                                  ("withdrawn") and mapped again on
 //                                  SIGUSR1 ("mapped again")
-//   x11-probe dpi                  print the font DPI XSETTINGS carries, as
-//                                  a toolkit reads it ("xft dpi N", "no xft
-//                                  dpi" where the settings name none, "no
-//                                  xsettings" with no manager), and exit
 //
 // Prints what the window gets, one per line: "configure X Y W H",
 // "focus in", "focus out", "key CODE", "button BUTTON". Runs until killed
@@ -53,26 +49,40 @@ use smithay::reexports::x11rb::rust_connection::RustConnection;
 use smithay::reexports::x11rb::wrapper::ConnectionExt as _;
 
 fn usage() -> ! {
-    eprintln!("usage: x11-probe color|fullscreen|bare|deaf|attention|grow|mode|corner|withdraw RRGGBB | x11-probe dpi");
+    eprintln!("usage: x11-probe color|fullscreen|bare|deaf|attention|grow|mode|corner|withdraw RRGGBB");
     std::process::exit(2);
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let rgb = |hex: &String| u32::from_str_radix(hex, 16).unwrap_or_else(|_| usage());
-    match (args.first().map(String::as_str), args.get(1)) {
-        (Some("color"), Some(hex)) => show(rgb(hex), false, false, false, false, false, None, false, false),
-        (Some("fullscreen"), Some(hex)) => show(rgb(hex), true, false, false, false, false, None, false, false),
-        (Some("bare"), Some(hex)) => show(rgb(hex), false, true, false, false, false, None, false, false),
-        (Some("deaf"), Some(hex)) => show(rgb(hex), false, false, true, false, false, None, false, false),
-        (Some("attention"), Some(hex)) => show(rgb(hex), false, false, false, true, false, None, false, false),
-        (Some("grow"), Some(hex)) => show(rgb(hex), false, false, false, false, true, None, false, false),
-        (Some("mode"), Some(hex)) => show(rgb(hex), false, false, false, false, false, Some((800, 600)), false, false),
-        (Some("corner"), Some(hex)) => show(rgb(hex), false, true, false, false, false, None, true, false),
-        (Some("withdraw"), Some(hex)) => show(rgb(hex), false, false, false, false, false, None, false, true),
-        (Some("dpi"), None) => dpi(),
+    let [mode, hex] = &args[..] else { usage() };
+    let kind = match mode.as_str() {
+        "color" => Kind::default(),
+        "fullscreen" => Kind { fullscreen: true, ..Kind::default() },
+        "bare" => Kind { bare: true, ..Kind::default() },
+        "deaf" => Kind { deaf: true, ..Kind::default() },
+        "attention" => Kind { attention: true, ..Kind::default() },
+        "grow" => Kind { grow: true, ..Kind::default() },
+        "mode" => Kind { mode: Some((800, 600)), ..Kind::default() },
+        "corner" => Kind { bare: true, corner: true, ..Kind::default() },
+        "withdraw" => Kind { withdraw: true, ..Kind::default() },
         _ => usage(),
-    }
+    };
+    show(u32::from_str_radix(hex, 16).unwrap_or_else(|_| usage()), kind);
+}
+
+// What sets a mode's window apart from the plain one of the color.
+#[derive(Default)]
+struct Kind {
+    fullscreen: bool,
+    bare: bool,
+    deaf: bool,
+    attention: bool,
+    grow: bool,
+    // The resolution set before it maps, its own size.
+    mode: Option<(u16, u16)>,
+    corner: bool,
+    withdraw: bool,
 }
 
 fn atom(conn: &RustConnection, name: &str) -> u32 {
@@ -110,48 +120,6 @@ fn fail(why: &str) -> ! {
     std::process::exit(1);
 }
 
-// `Xft/DPI` of an _XSETTINGS_SETTINGS property written least significant
-// byte first, in the 1024ths of a dot per inch it is kept in.
-fn xft_dpi(blob: &[u8]) -> Option<i32> {
-    let short = |at: usize| Some(u16::from_le_bytes(blob.get(at..at + 2)?.try_into().ok()?) as usize);
-    let long = |at: usize| Some(u32::from_le_bytes(blob.get(at..at + 4)?.try_into().ok()?));
-    let padded = |len: usize| (len + 3) & !3;
-    let mut at = 12;
-    for _ in 0..long(8)? {
-        let kind = *blob.get(at)?;
-        let name_len = short(at + 2)?;
-        let name = blob.get(at + 4..at + 4 + name_len)?;
-        // The setting's header, its name, and the serial it changed at.
-        at += 4 + padded(name_len) + 4;
-        match kind {
-            0 if name == b"Xft/DPI" => return Some(long(at)? as i32),
-            0 => at += 4,
-            1 => at += 4 + padded(long(at)? as usize),
-            _ => at += 8,
-        }
-    }
-    None
-}
-
-fn dpi() {
-    let (conn, screen) = RustConnection::connect(None).expect("connect to $DISPLAY");
-    let owner = conn
-        .get_selection_owner(atom(&conn, &format!("_XSETTINGS_S{screen}")))
-        .expect("selection owner")
-        .reply()
-        .expect("selection owner")
-        .owner;
-    if owner == 0 {
-        fail("no xsettings");
-    }
-    let settings = atom(&conn, "_XSETTINGS_SETTINGS");
-    let blob = conn.get_property(false, owner, settings, AtomEnum::ANY, 0, 65536).expect("settings").reply().expect("settings").value;
-    match xft_dpi(&blob) {
-        Some(dpi) => println!("xft dpi {}", dpi as f64 / 1024.0),
-        None => fail("no xft dpi"),
-    }
-}
-
 // SIGUSR1 held for sigwait, so it waits rather than kills.
 fn hold_usr1() -> libc::sigset_t {
     unsafe {
@@ -163,18 +131,8 @@ fn hold_usr1() -> libc::sigset_t {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show(
-    rgb: u32,
-    fullscreen: bool,
-    bare: bool,
-    deaf: bool,
-    attention: bool,
-    grow: bool,
-    mode: Option<(u16, u16)>,
-    corner: bool,
-    withdraw: bool,
-) {
+fn show(rgb: u32, kind: Kind) {
+    let Kind { fullscreen, bare, deaf, attention, grow, mode, corner, withdraw } = kind;
     let usr1 = withdraw.then(hold_usr1);
     let (conn, screen) = RustConnection::connect(None).expect("connect to $DISPLAY");
     let root = conn.setup().roots[screen].root;

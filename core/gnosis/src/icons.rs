@@ -13,10 +13,11 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
+use demiurge_core::wake::Wake;
+
 use crate::mime::Types;
 use crate::sublimation::Scratch;
 use crate::svg;
-use crate::wake::Wake;
 
 /// Where the themes and the MIME database are looked for.
 #[derive(Clone, Default)]

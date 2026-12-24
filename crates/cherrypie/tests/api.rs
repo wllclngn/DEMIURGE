@@ -104,7 +104,7 @@ impl Client {
         };
         let r = self.send("POST", "/windows", w);
         assert_eq!(r.status, 200, "{:?}", r.body);
-        serde_json::from_value(r.body).unwrap_or_default()
+        serde_json::from_value(r.body).expect("a placement")
     }
 }
 
@@ -129,53 +129,73 @@ fn a_rule_places_a_window_with_no_x_display() {
 // the file, is reloaded as one written in place is.
 #[test]
 fn a_config_renamed_into_place_is_reloaded() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
-    std::fs::write(&config, "[[rule]]\nclass = \"Term\"\nworkspace = 2\n").unwrap();
+    let (daemon, dir, config) = daemon_on("[[rule]]\nclass = \"Term\"\nworkspace = 2\n", 30);
+    let mut c = Client::connect(&daemon);
+    assert_eq!(c.place(1, "Term").tag, Some(Tag::Index(2)));
+
+    std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
+    let saved = dir.path().join("elsewhere/config.toml");
+    std::fs::write(&saved, "[[rule]]\nclass = \"Term\"\nfocus = true\n").unwrap();
+    std::fs::rename(&saved, &config).unwrap();
+
+    let mut window = 1;
+    let reloaded = wait_until(|| {
+        window += 1;
+        let placed = c.place(window, "Term");
+        (placed.tag, placed.focus) == (None, Some(true))
+    });
+    assert!(reloaded, "the config renamed into place was not reloaded");
+}
+
+// The config lies beside DEMIURGE's own and ABRAXAS's, in the directory the
+// daemon watches, and a save of one of those reloads nothing. Told by a
+// config that is a link to a file elsewhere, changed there, where no save is
+// seen: The daemon runs on the rules it read until its own name is saved.
+#[test]
+fn a_file_saved_beside_the_config_reloads_nothing() {
+    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (config, rules) = (dir.path().join("cherrypie.toml"), elsewhere.path().join("rules.toml"));
+    std::fs::write(&rules, "[[rule]]\nclass = \"Term\"\nworkspace = 2\n").unwrap();
+    std::os::unix::fs::symlink(&rules, &config).unwrap();
     let (daemon, _) = start(&config, 30);
     let mut c = Client::connect(&daemon);
     assert_eq!(c.place(1, "Term").tag, Some(Tag::Index(2)));
 
-    let elsewhere = tempfile::tempdir().unwrap();
-    let saved = elsewhere.path().join("config.toml");
-    std::fs::write(&saved, "[[rule]]\nclass = \"Term\"\nfocus = true\n").unwrap();
-    std::fs::rename(&saved, &config).unwrap();
+    std::fs::write(&rules, "[[rule]]\nclass = \"Term\"\nfocus = true\n").unwrap();
+    std::fs::write(dir.path().join("settings.toml"), "[general]\n").unwrap();
+    let saved = dir.path().join(".abraxas.toml.swp");
+    std::fs::write(&saved, "[location]\n").unwrap();
+    std::fs::rename(&saved, dir.path().join("abraxas.toml")).unwrap();
+    // The daemon reads what its directory has told it before it answers.
+    let placed = c.place(2, "Term");
+    assert_eq!((placed.tag, placed.focus), (Some(Tag::Index(2)), None), "a file saved beside the config reloaded it");
 
-    let deadline = Instant::now() + WAIT;
-    let mut window = 2;
-    let placed = loop {
-        let p = c.place(window, "Term");
-        if p.tag.is_none() || Instant::now() > deadline {
-            break p;
-        }
-        window += 1;
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    assert_eq!((placed.tag, placed.focus), (None, Some(true)), "the config renamed into place was not reloaded");
+    // Its own name saved, a link renamed over it.
+    let link = dir.path().join(".cherrypie.toml.new");
+    std::os::unix::fs::symlink(&rules, &link).unwrap();
+    std::fs::rename(&link, &config).unwrap();
+    let mut window = 3;
+    assert!(
+        wait_until(|| {
+            window += 1;
+            let placed = c.place(window, "Term");
+            (placed.tag, placed.focus) == (None, Some(true))
+        }),
+        "a save of the config itself was not reloaded"
+    );
 }
 
 #[test]
 fn a_window_that_lasts_is_learned_from_the_api_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
-    let (daemon, _) = start(&config, 1);
+    let (daemon, _dir, config) = daemon_on("", 1);
     let mut c = Client::connect(&daemon);
 
     c.place(1, "Lasting");
     c.place(2, "Fleeting");
     assert_eq!(c.send("DELETE", "/windows/2", ()).status, 204);
-    let deadline = Instant::now() + WAIT;
-    let learned = loop {
-        // Nothing else wakes the daemon once its interval runs out.
-        c.send("PUT", "/monitors", vec![Monitor { name: "M".into(), rect: Rect { x: 0, y: 0, w: 1280, h: 720 }, work_area: AREA }]);
-        let text = std::fs::read_to_string(&config).unwrap_or_default();
-        if text.contains("Lasting") || Instant::now() > deadline {
-            break text;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    assert!(learned.contains("class = '^Lasting$'"), "no learned rule:\n{learned}");
-    assert!(!learned.contains("Fleeting"), "a window closed before its interval was learned:\n{learned}");
+    assert!(wait_until(|| config_text(&config).contains("class = '^Lasting$'")), "no learned rule:\n{}", config_text(&config));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!config_text(&config).contains("Fleeting"), "a window closed before its interval was learned:\n{}", config_text(&config));
 }
 
 // cherrypie on a config holding `rules` (none: No file yet), and where
@@ -291,6 +311,22 @@ fn a_window_moved_before_its_rule_is_written_keeps_the_spot() {
     assert!(wait_until(|| config_text(&config).contains("'^Fresh$'")), "the daemon did not write the rule once its interval ran out");
     let text = config_text(&config);
     assert!(text.contains("position = [\"0%\", \"0%\"]") && text.contains("monitor = \"M\""), "{text}");
+}
+
+// A rule the user writes for a class while its learned one waits out the
+// interval stands alone: A learned one after it would override it.
+#[test]
+fn a_rule_written_meanwhile_is_not_learned_over() {
+    let (daemon, _dir, config) = daemon_on("", 2);
+    let mut c = Client::connect(&daemon);
+    c.place(1, "Fresh");
+    c.place(2, "Other");
+    std::fs::write(&config, "[[rule]]\nclass = \"Fresh\"\nfocus = false\n").unwrap();
+
+    // The class beside it is learned once the interval has run out for both.
+    assert!(wait_until(|| config_text(&config).contains("'^Other$'")), "{}", config_text(&config));
+    assert!(!config_text(&config).contains("'^Fresh$'"), "{}", config_text(&config));
+    assert_eq!(c.place(3, "Fresh").focus, Some(false));
 }
 
 // A second daemon on the same display bows out, so no window is answered

@@ -101,8 +101,6 @@ pub struct Overlay {
     // Whether the mouse button is currently held (gates path-tool
     // point sampling during motion).
     pointer_down: bool,
-    // Next number for the Counter tool. Increments on each placement.
-    counter: u32,
 }
 
 impl Overlay {
@@ -129,7 +127,6 @@ impl Overlay {
             current_path: Vec::new(),
             text_edit: None,
             pointer_down: false,
-            counter: 1,
         }
     }
 
@@ -196,10 +193,11 @@ impl Overlay {
         }
     }
 
-    // Drop a numbered marker at `at` and advance the counter.
+    // Drop a numbered marker at `at`, the next after those there are: One
+    // undone gives its number back.
     fn place_counter(&mut self, at: (i32, i32)) {
-        self.annotations.push(Annotation::Counter { x: at.0, y: at.1, n: self.counter, color: self.color(), size: self.size });
-        self.counter += 1;
+        let n = 1 + self.annotations.iter().filter(|a| matches!(a, Annotation::Counter { .. })).count() as u32;
+        self.annotations.push(Annotation::Counter { x: at.0, y: at.1, n, color: self.color(), size: self.size });
         self.redo.clear();
     }
 
@@ -266,12 +264,13 @@ impl Overlay {
         }
     }
 
-    /// A key, by its keysym with Ctrl and Shift as held.
-    pub fn key(&mut self, sym: u32, ctrl: bool, shift: bool) -> Key {
-        // TEXT-INPUT MODE: while typing a text annotation, all printable
-        // keys go into the buffer; only Enter (commit) / Esc (cancel) /
-        // Backspace are special. This must run before the command keys so
-        // typing 'a' inserts 'a' rather than arming the arrow tool.
+    /// A key, by its keysym and the text it types, with Ctrl and Shift as
+    /// held.
+    pub fn key(&mut self, sym: u32, utf8: &str, ctrl: bool, shift: bool) -> Key {
+        // TEXT-INPUT MODE: while typing a text annotation, every key that
+        // types text goes into the buffer; only Enter (commit) / Esc
+        // (cancel) / Backspace are special. This must run before the command
+        // keys so typing 'a' inserts 'a' rather than arming the arrow tool.
         if let Some((_, _, text)) = self.text_edit.as_mut() {
             match sym {
                 0xff0d | 0xff8d => self.commit_text(),
@@ -279,7 +278,7 @@ impl Overlay {
                 0xff08 => {
                     text.pop();
                 }
-                s if (0x20..=0x7e).contains(&s) => text.push(s as u8 as char),
+                _ if !ctrl && !utf8.chars().any(char::is_control) => text.push_str(utf8),
                 _ => {}
             }
             return Key::Continue;
@@ -304,18 +303,18 @@ impl Overlay {
                 self.commit_path();
                 return Key::Save { copy: false };
             }
-            0x70 if ctrl => {
+            0x70 | 0x50 if ctrl => {
                 // Ctrl+P: pin the annotated crop to the screen + save.
                 self.commit_path();
                 return Key::Pin;
             }
-            0x7a if ctrl => {
+            0x7a | 0x5a if ctrl => {
                 // Ctrl+Z: undo.
                 if let Some(a) = self.annotations.pop() {
                     self.redo.push(a);
                 }
             }
-            0x79 | 0x72 if ctrl => {
+            0x79 | 0x59 | 0x72 | 0x52 if ctrl => {
                 // Ctrl+Y / Ctrl+R: redo.
                 if let Some(a) = self.redo.pop() {
                     self.annotations.push(a);

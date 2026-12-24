@@ -2,10 +2,11 @@
 // the seccomp filter after its first accepted frame.
 //
 // Raw landlock_create_ruleset / landlock_add_rule / landlock_restrict_self
-// via libc::syscall. Every ABI-1 filesystem right is handled, and the only
-// grants are reads: Fonts (system, the fontconfig caches, the user's own
-// font dirs), /etc (localtime, fontconfig), /usr and /proc (uptime). No
-// writes or execution anywhere, and the rest of $HOME is unreadable.
+// via libc::syscall. Every ABI-1 filesystem right is handled, and ABI 3's
+// where the kernel has it, and the only grants are reads: Fonts (system, the
+// fontconfig caches, the user's own font dirs), /etc (localtime,
+// fontconfig), /usr and /proc (uptime). No writes or execution anywhere, and
+// the rest of $HOME is unreadable.
 // Already-open descriptors (the X socket, the parent's socket, stderr) are
 // not affected. Gracefully a no-op on kernels without landlock.
 
@@ -20,6 +21,8 @@ const ACCESS_FS_READ_FILE: u64 = 1 << 2;
 const ACCESS_FS_READ_DIR: u64 = 1 << 3;
 // EXECUTE through MAKE_SYM: Every right landlock ABI 1 defines.
 const ACCESS_FS_ALL_V1: u64 = (1 << 13) - 1;
+// ABI 3's: Emptying a file, which O_TRUNC does to one opened only to read.
+const ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 
 #[repr(C)]
 struct RulesetAttr {
@@ -69,7 +72,8 @@ pub fn install_sandbox(home: &str) -> bool {
     if abi < 1 {
         return false;
     }
-    let attr = RulesetAttr { handled_access_fs: ACCESS_FS_ALL_V1, handled_access_net: 0 };
+    let truncate = if abi >= 3 { ACCESS_FS_TRUNCATE } else { 0 };
+    let attr = RulesetAttr { handled_access_fs: ACCESS_FS_ALL_V1 | truncate, handled_access_net: 0 };
     let ruleset_fd = unsafe {
         libc::syscall(
             NR_LANDLOCK_CREATE_RULESET,

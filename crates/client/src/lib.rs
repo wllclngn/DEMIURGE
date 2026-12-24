@@ -1,8 +1,9 @@
 // What DEMIURGE's Wayland binaries share as clients of the compositor: The
 // keyboard read through xkbcommon with key repeat, a Cairo frame drawn
-// straight into a wl_shm buffer, the event loop, and the monitors' frames
-// copied through ext-image-copy-capture. smithay-client-toolkit binds the
-// globals and keeps the outputs, the seat and the shm pool.
+// straight into a wl_shm buffer, the event loop, the monitors' frames
+// copied through ext-image-copy-capture, and the toplevel window GNOSIS
+// and DEMIURGE Settings show. smithay-client-toolkit binds the globals and
+// keeps the outputs, the seat and the shm pool.
 
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Instant;
@@ -13,6 +14,7 @@ use wayland_client::{EventQueue, QueueHandle};
 pub mod capture;
 pub mod keyboard;
 pub mod shm;
+pub mod toplevel;
 
 /// What `run` waits for after a round of events.
 pub enum Next {

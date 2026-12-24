@@ -31,8 +31,9 @@ const SHADOW_DROP: f64 = 8.0;
 const SHADOW_ALPHA: f64 = 0.42;
 /// The room the shadow takes round the panel in the menu's pixels.
 pub const MARGIN: i32 = (SHADOW_REACH + SHADOW_DROP) as i32;
-// macOS marks a minimized window in its Window menu the same way.
-const MARK: &str = "\u{25C6}";
+/// The mark before a minimized window's name, as macOS marks one in its
+/// Window menu.
+pub const MARK: &str = "\u{25C6}";
 
 /// A window's icon: Cairo ARGB32 pixels, premultiplied, width * 4 a row.
 pub struct Icon {

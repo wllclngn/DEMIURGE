@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -164,15 +165,15 @@ fn event_loop(
         }
 
         // Config reload
-        if fds[INOTIFY].revents & libc::POLLIN != 0 {
-            drain_inotify(inotify_fd);
-            if let Some(new_rules) = load_rules(config_path) {
-                eprintln!(
-                    "[cherrypie] config reloaded ({} rules)",
-                    new_rules.len()
-                );
-                rules = new_rules;
-            }
+        if fds[INOTIFY].revents & libc::POLLIN != 0
+            && config_saved(inotify_fd, config_path)
+            && let Some(new_rules) = load_rules(config_path)
+        {
+            eprintln!(
+                "[cherrypie] config reloaded ({} rules)",
+                new_rules.len()
+            );
+            rules = new_rules;
         }
 
         // API: new clients, then requests on the ready connections.
@@ -395,8 +396,9 @@ fn placement(rules: &[&CompiledRule], w: &NewWindow, monitors: &[api::Monitor]) 
 }
 
 // Write each pending rule whose interval has run out, if any window of its
-// class is still open as the API client last described it; a class whose
-// windows all closed first is dropped.
+// class is still open as the API client last described it and the config has
+// no rule for it by then; a class whose windows all closed first is dropped,
+// and so is one the user wrote a rule for, which a later rule would override.
 fn persist_lasting(
     state: &ApiState,
     rules: &mut Vec<CompiledRule>,
@@ -410,8 +412,12 @@ fn persist_lasting(
         .partition(|p| now.duration_since(p.since) >= learn_after);
     *pending = waiting;
     for p in due {
-        if !p.windows.iter().any(|w| state.live.contains_key(w)) {
+        let Some(w) = p.windows.iter().find_map(|w| state.live.get(w)) else {
             eprintln!("[cherrypie] not learning '{}': no window of it stayed open", p.class);
+            continue;
+        };
+        if rules.iter().any(|r| r.matches(&w.class, &w.title, &w.role, &w.process, &w.window_type)) {
+            eprintln!("[cherrypie] not learning '{}': the config has a rule for it", p.class);
             continue;
         }
         match learn::append(config_path, &p.text) {
@@ -482,9 +488,25 @@ fn drain_signalfd(fd: i32) {
     }
 }
 
-fn drain_inotify(fd: i32) {
-    unsafe {
-        let mut buf = [0u8; 4096];
-        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+// Whether what the watch has to say names the config. Its directory is
+// DEMIURGE's, where DEMIURGE's own config and ABRAXAS's are saved too, and
+// a save of one of those is none of the rules'.
+fn config_saved(fd: i32, config_path: &Path) -> bool {
+    const HEADER: usize = std::mem::size_of::<libc::inotify_event>();
+    let config = config_path.file_name().map(|name| name.as_bytes());
+    let mut buf = [0u8; 4096];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    let (mut saved, mut at) = (false, 0);
+    while n > 0 && at + HEADER <= n as usize {
+        // SAFETY: The kernel writes whole events, each a header and the
+        // name's bytes its `len` counts; the header is read unaligned from
+        // within what was read.
+        let event = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(at).cast::<libc::inotify_event>()) };
+        let name = &buf[at + HEADER..(at + HEADER + event.len as usize).min(n as usize)];
+        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+        // An overflow lost the names it stood for, the config's maybe.
+        saved |= event.mask & libc::IN_Q_OVERFLOW != 0 || Some(name) == config;
+        at += HEADER + event.len as usize;
     }
+    saved
 }

@@ -1,8 +1,9 @@
 // GNOSIS's back at work on files, with no window: What is pasted, trashed,
-// removed, renamed and made, asked for by requests and told in snapshots.
-// Every folder is made for the test, and so is the trash.
+// removed, renamed, made and extracted, asked for by requests and told in
+// snapshots. Every folder is made for the test, and so is the trash.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use gnosis::back::{Answer, Back, Question, Request, Select, Setup, Snapshot};
 use gnosis::listing::{Kind, Order};
@@ -10,7 +11,7 @@ use gnosis::ops::Clash;
 
 #[path = "common/snapshots.rs"]
 mod snapshots;
-use snapshots::{names, read, selected, until};
+use snapshots::{many, names, read, selected, until};
 
 // The folder shown (sub with a file in it, a.txt, b.txt), a folder beside
 // it to bring files from (one of them another a.txt), and a trash.
@@ -64,6 +65,14 @@ impl Desk {
     // The snapshot once a job has ended and the listing is `listed`.
     fn done(&self, listed: &[&str]) -> std::sync::Arc<Snapshot> {
         until(&self.back, "the job done and the listing told of it", |snapshot| snapshot.said.is_some() && snapshot.working.is_none() && names(snapshot) == listed)
+    }
+
+    // An archive in the folder shown of files of the one beside it, once
+    // the listing is told of it.
+    fn pack(&self, name: &str, files: &[&str]) {
+        let made = Command::new("bsdtar").arg("-acf").arg(self.here(name)).arg("-C").arg(self.tmp.path().join("from")).args(files).status().expect("bsdtar runs");
+        assert!(made.success(), "{name} was not made");
+        until(&self.back, "told of the archive", |snapshot| snapshot.named(name));
     }
 
     fn select(&self, picked: &[&str]) {
@@ -214,6 +223,36 @@ fn what_is_removed_for_good_is_asked_about_first() {
     assert!(!desk.tmp.path().join("Trash").exists(), "what is removed for good goes to no trash");
 }
 
+// The archives among what is selected are extracted, each beside itself, and
+// nothing else selected is touched. One opened is extracted too, where the
+// opener would have shown this folder in a second window.
+#[test]
+fn the_archives_among_what_is_selected_are_extracted() {
+    let desk = Desk::new();
+    desk.pack("pack.zip", &["one.txt", "two.txt"]);
+    desk.pack("more.tar.gz", &["three.txt"]);
+    std::fs::create_dir(desk.here("folder.zip")).unwrap();
+    until(&desk.back, "told of the folder", |snapshot| snapshot.named("folder.zip"));
+
+    // A folder is no archive, whatever its name, and neither is a file by
+    // any other.
+    desk.select(&["folder.zip", "a.txt"]);
+    let nothing = desk.ask(Request::Extract);
+    assert_eq!((nothing.said.as_deref(), nothing.working.is_none(), nothing.len()), (None, true, 6));
+
+    desk.select(&["folder.zip", "a.txt", "more.tar.gz", "pack.zip"]);
+    desk.back.ask(Request::Extract);
+    let done = desk.done(&["folder.zip", "more", "pack", "sub", "a.txt", "b.txt", "more.tar.gz", "pack.zip"]);
+    assert_eq!(done.said.as_deref(), Some("extracted 2"));
+    assert_eq!((text(&desk.here("pack/one.txt")), text(&desk.here("pack/two.txt")), text(&desk.here("more/three.txt"))), ("1".into(), "2".into(), "3".into()));
+    assert_eq!(selected(&done), ["folder.zip", "a.txt", "more.tar.gz", "pack.zip"], "what is selected was let go");
+
+    let row = names(&done).iter().position(|name| name == "pack.zip").unwrap();
+    desk.back.ask(Request::Activate { row, rows: done.rows });
+    let again = desk.done(&["folder.zip", "more", "pack", "pack copy", "sub", "a.txt", "b.txt", "more.tar.gz", "pack.zip"]);
+    assert_eq!((again.said.as_deref(), text(&desk.here("pack copy/two.txt"))), (Some("extracted pack.zip"), "2".into()));
+}
+
 #[test]
 fn an_entry_is_renamed_by_its_name_and_a_folder_is_made() {
     let desk = Desk::new();
@@ -296,15 +335,11 @@ fn what_is_dropped_on_a_folder_is_moved_there_or_copied() {
     said("sub cannot go into itself");
     assert!(sub.join("inner").exists());
 
-    // From another filesystem it is copied, though not asked to be: /tmp
-    // and /dev/shm are two wherever both are mounts of their own.
+    // From another filesystem it is copied, though not asked to be:
+    // /dev/shm is one of its own.
     use std::os::unix::fs::MetadataExt;
-    let Ok(far) = tempfile::tempdir_in("/dev/shm") else {
-        return;
-    };
-    if std::fs::metadata(far.path()).unwrap().dev() == std::fs::metadata(&here).unwrap().dev() {
-        return;
-    }
+    let far = tempfile::tempdir_in("/dev/shm").unwrap();
+    assert_ne!(std::fs::metadata(far.path()).unwrap().dev(), std::fs::metadata(&here).unwrap().dev(), "/dev/shm is the filesystem the test's folders are on");
     std::fs::write(far.path().join("far.txt"), "far").unwrap();
     desk.back.ask(drop(far.path().join("far.txt"), &here, false));
     said("copied far.txt");
@@ -327,19 +362,6 @@ fn what_a_job_made_is_gone_to_with_nothing_selected_before_it() {
     assert_eq!(selected(&renamed), ["y.txt"]);
 }
 
-// A folder of so many files beside the one shown, to make a job of.
-fn many(desk: &Desk, count: usize) -> Vec<PathBuf> {
-    let dir = desk.tmp.path().join("many");
-    std::fs::create_dir(&dir).unwrap();
-    (0..count)
-        .map(|n| {
-            let path = dir.join(format!("f{n:05}"));
-            std::fs::write(&path, [n as u8; 4096]).unwrap();
-            path
-        })
-        .collect()
-}
-
 // The names in the folder shown that a job leaves while it works.
 fn half_made(desk: &Desk) -> Vec<String> {
     let entries = std::fs::read_dir(desk.tmp.path().join("here")).unwrap();
@@ -349,7 +371,7 @@ fn half_made(desk: &Desk) -> Vec<String> {
 #[test]
 fn a_job_is_told_of_as_it_runs_and_ends_when_it_is_asked_to() {
     let desk = Desk::new();
-    let files = many(&desk, 3000);
+    let files = many(&desk.from("many"), 3000);
     desk.back.ask(Request::Paste { files, cut: false, into: desk.shown() });
     let working = until(&desk.back, "working", |snapshot| snapshot.working.is_some());
     assert_eq!(working.working.as_ref().map(|working| working.of), Some(3000));
@@ -370,7 +392,7 @@ fn a_job_is_told_of_as_it_runs_and_ends_when_it_is_asked_to() {
 #[test]
 fn a_back_let_go_waits_for_the_job_in_hand() {
     let desk = Desk::new();
-    let files = many(&desk, 3000);
+    let files = many(&desk.from("many"), 3000);
     desk.back.ask(Request::Paste { files, cut: false, into: desk.shown() });
     until(&desk.back, "working", |snapshot| snapshot.working.is_some());
     let Desk { tmp, back } = desk;

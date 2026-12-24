@@ -46,51 +46,15 @@ fn mk(name: &str, x: i32, y: i32, w: u32, h: u32) -> Monitor {
 }
 
 #[test]
-fn try_new_rejects_empty() {
+fn monitors_are_a_list_of_at_least_one() {
     assert!(Monitors::try_new(Vec::new()).is_none());
-}
 
-#[test]
-fn try_new_accepts_non_empty() {
-    let m = Monitors::try_new(vec![mk("DP-1", 0, 0, 1920, 1080)]).expect("non-empty");
-    assert_eq!(m.len(), 1);
-    assert_eq!(m.first().name, "DP-1");
-}
+    let (dp1, dp2) = (mk("DP-1", 0, 0, 1920, 1080), mk("DP-2", 1920, 0, 2560, 1440));
+    let two = Monitors::try_new(vec![dp1.clone(), dp2.clone()]).expect("a list of two");
+    assert_eq!(two.first(), &dp1);
+    assert_eq!(*two, [dp1.clone(), dp2]);
 
-#[test]
-fn single_yields_one_element() {
-    let m = Monitors::single(mk("HDMI-A-0", 0, 0, 2560, 1440));
-    assert_eq!(m.len(), 1);
-    assert_eq!(m.first().width, 2560);
-}
-
-#[test]
-fn first_returns_head_with_multiple_elements() {
-    let m = Monitors::try_new(vec![
-        mk("DP-1", 0, 0, 1920, 1080),
-        mk("DP-2", 1920, 0, 2560, 1440),
-    ])
-    .unwrap();
-    assert_eq!(m.first().name, "DP-1");
-    assert_eq!(m.len(), 2);
-}
-
-#[test]
-fn deref_to_slice_supports_iter() {
-    let m = Monitors::try_new(vec![
-        mk("a", 0, 0, 100, 100),
-        mk("b", 100, 0, 100, 100),
-    ])
-    .unwrap();
-    let names: Vec<&str> = m.iter().map(|x| x.name.as_str()).collect();
-    assert_eq!(names, vec!["a", "b"]);
-}
-
-#[test]
-fn equality_is_elementwise() {
-    let a = Monitors::single(mk("DP-1", 0, 0, 1920, 1080));
-    let b = Monitors::single(mk("DP-1", 0, 0, 1920, 1080));
-    let c = Monitors::single(mk("DP-1", 0, 0, 2560, 1440));
-    assert_eq!(a, b);
-    assert_ne!(a, c);
+    let one = Monitors::single(dp1.clone());
+    assert_eq!(*one, [dp1]);
+    assert_ne!(one, Monitors::single(mk("DP-1", 0, 0, 2560, 1440)), "a monitor of another size is the same one");
 }

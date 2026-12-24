@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Paths {
     pub config_file: PathBuf,
@@ -12,17 +12,47 @@ impl Paths {
         let home = std::env::var("HOME").map_err(|_| {
             io::Error::new(io::ErrorKind::NotFound, "HOME not set")
         })?;
-        let config_dir = PathBuf::from(&home).join(".config").join("cherrypie");
+        Self::in_home(Path::new(&home))
+    }
+
+    /// The config under `home`, beside DEMIURGE's, its directory made.
+    /// v0.10.0's, in a directory of cherrypie's own, is carried to it first
+    /// where none is there yet: Renamed, or copied and removed where the two
+    /// lie on different filesystems. That directory goes once it is empty.
+    pub fn in_home(home: &Path) -> Result<Self, io::Error> {
+        let config_dir = home.join(".config").join("demiurge");
         fs::create_dir_all(&config_dir)?;
+        let config_file = config_dir.join("cherrypie.toml");
 
-        Ok(Self {
-            config_file: config_dir.join("config.toml"),
-        })
+        let old_dir = home.join(".config").join("cherrypie");
+        let old = old_dir.join("config.toml");
+        if !config_file.exists() && old.exists() {
+            fs::rename(&old, &config_file)
+                .or_else(|_| fs::copy(&old, &config_file).and_then(|_| fs::remove_file(&old)))
+                .map_err(|e| {
+                    io::Error::new(e.kind(), format!("carrying {} to {}: {}", old.display(), config_file.display(), e))
+                })?;
+            eprintln!("[cherrypie] carried {} to {}", old.display(), config_file.display());
+        }
+        let _ = fs::remove_dir(&old_dir);
+
+        Ok(Self { config_file })
     }
 
+    /// The config `path` names. A name with no folder is in the one it was
+    /// named in, which is watched for its save.
     pub fn with_config(path: PathBuf) -> Self {
-        Self { config_file: path }
+        Self { config_file: std::path::absolute(&path).unwrap_or(path) }
     }
+}
+
+/// The config under `home` where it lies, nothing moved: v0.10.0's stays in
+/// its own directory until cherrypie carries it as it starts, since one of
+/// v0.10.0 still running reads it there.
+pub fn lies_in(home: &Path) -> PathBuf {
+    let config = home.join(".config");
+    let (here, old) = (config.join("demiurge").join("cherrypie.toml"), config.join("cherrypie").join("config.toml"));
+    if !here.exists() && old.exists() { old } else { here }
 }
 
 // Position can be:
@@ -100,9 +130,12 @@ pub fn load(paths: &Paths) -> Result<Config, String> {
         Err(e) => return Err(format!("{}: {}", paths.config_file.display(), e)),
     };
 
-    let config: Config = toml::from_str(&content).map_err(|e| {
-        format!("{}: {}", paths.config_file.display(), e)
-    })?;
+    parse(&content).map_err(|e| format!("{}: {}", paths.config_file.display(), e))
+}
+
+/// The rules a file of this text holds.
+pub fn parse(text: &str) -> Result<Config, String> {
+    let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
 
     for (i, rule) in config.rule.iter().enumerate() {
         if rule.class.is_none()
@@ -128,7 +161,8 @@ pub fn load(paths: &Paths) -> Result<Config, String> {
     Ok(config)
 }
 
-const NAMED_POSITIONS: &[&str] = &[
+/// The places on a monitor a rule can name as its `position`.
+pub const NAMED_POSITIONS: &[&str] = &[
     "center",
     "top-left",
     "top-right",

@@ -1,10 +1,9 @@
 // Minimize and the tag menu under demiurge, with each window's
 // icon. A minimized window keeps its tag but leaves the tiles, the
-// screen, focus and Alt+Tab until the tag menu or its own activation brings
-// it back. The tag menu lists the windows of the tag in view, minimized
-// ones marked, as one of the bar's menus (menu.rs): Clicking the tag in
-// view on the bar, or pressing its key again, opens it, and picking a
-// window brings it forward.
+// screen and the focus until Alt+Tab, the tag menu or its own activation
+// brings it back. The tag menu lists the windows of the tag in view,
+// minimized ones marked, as one of the bar's menus (menu.rs): Clicking the
+// tag in view on the bar opens it, and picking a window brings it forward.
 
 use demiurge_core::menu::{Icon, Item, Row};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
@@ -89,10 +88,9 @@ impl Wm {
         self.queue_redraw();
     }
 
-    /// Open the tag menu under the tag `monitor` shows: From its key with the
-    /// first entry selected, from a click with none. Nothing for an empty
-    /// tag.
-    pub fn open_tag_menu(&mut self, monitor: usize, from_key: bool) {
+    /// Open the tag menu under the tag `monitor` shows, no row chosen, as a
+    /// click on the tag does. Nothing for an empty tag.
+    pub fn open_tag_menu(&mut self, monitor: usize) {
         if self.menu.is_some() || self.locked() {
             return;
         }
@@ -118,7 +116,7 @@ impl Wm {
             return;
         }
         let x = self.cells.tags.get(tag).map_or(0, |cell| cell.0);
-        self.open_menu(Kind::Tag, monitor, x, rows, from_key);
+        self.open_menu(Kind::Tag, monitor, x, rows, false);
     }
 
     /// Window `id` is gone: A tag menu listing it is drawn again without
@@ -135,7 +133,7 @@ impl Wm {
         let (monitor, chosen) = (open.monitor, open.menu.selected);
         let chosen_window = chosen.and_then(|row| open.menu.item(row)).map(|item| item.id);
         self.menu = None;
-        self.open_tag_menu(monitor, false);
+        self.open_tag_menu(monitor);
         if let Some(open) = self.menu.as_mut() {
             let rows = open.menu.rows().len();
             open.menu.selected = match (chosen, chosen_window.and_then(|window| row_of(open.menu.rows(), window))) {
@@ -194,7 +192,7 @@ impl Wm {
         };
         self.focused_monitor = monitor;
         if self.active_tags[monitor] == tag {
-            self.open_tag_menu(monitor, false);
+            self.open_tag_menu(monitor);
         } else {
             self.view_tag(tag);
         }

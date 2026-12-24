@@ -33,15 +33,6 @@ fn layout_next_cycles() {
 }
 
 #[test]
-fn layout_full_cycle() {
-    let mut l = Layout::Floating;
-    l = l.next(); // Tile
-    l = l.next(); // Monocle
-    l = l.next(); // Floating
-    assert_eq!(l, Layout::Floating);
-}
-
-#[test]
 fn layout_from_str() {
     assert_eq!(Layout::from_str("floating"), Layout::Floating);
     assert_eq!(Layout::from_str("tile"), Layout::Tile);

@@ -16,13 +16,16 @@ const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
 // Filesystem access flags
-const ACCESS_FS_EXECUTE: u64 = 1 << 0;
 const ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
 const ACCESS_FS_READ_FILE: u64 = 1 << 2;
 const ACCESS_FS_READ_DIR: u64 = 1 << 3;
 const ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
 const ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
 const ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+// EXECUTE through MAKE_SYM: Every right landlock ABI 1 defines.
+const ACCESS_FS_ALL_V1: u64 = (1 << 13) - 1;
+// ABI 3's: Emptying a file, which O_TRUNC does to one opened only to read.
+const ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 
 #[repr(C)]
 struct RulesetAttr {
@@ -66,7 +69,10 @@ fn add_path_rule(ruleset_fd: i32, path: &str, access: u64) -> bool {
     ret == 0
 }
 
-pub fn install_sandbox(config_dir: &str) -> bool {
+/// The sandbox: `state_dir`, the override's and the pid file's, is the one
+/// directory written. `config_dir` is only read: ABRAXAS's config lies in it
+/// beside DEMIURGE's, whose commands the compositor runs.
+pub fn install_sandbox(state_dir: &str, config_dir: &str) -> bool {
     // Check kernel support
     let abi = unsafe {
         libc::syscall(
@@ -80,15 +86,11 @@ pub fn install_sandbox(config_dir: &str) -> bool {
         return false;
     }
 
-    // Define handled access types
+    // Every right there is, so that what no rule below grants is refused:
+    // One left out is granted everywhere.
+    let truncate = if abi >= 3 { ACCESS_FS_TRUNCATE } else { 0 };
     let attr = RulesetAttr {
-        handled_access_fs: ACCESS_FS_READ_FILE
-            | ACCESS_FS_READ_DIR
-            | ACCESS_FS_WRITE_FILE
-            | ACCESS_FS_REMOVE_FILE
-            | ACCESS_FS_MAKE_REG
-            | ACCESS_FS_MAKE_DIR
-            | ACCESS_FS_EXECUTE,
+        handled_access_fs: ACCESS_FS_ALL_V1 | truncate,
         handled_access_net: 0,
     };
 
@@ -104,14 +106,17 @@ pub fn install_sandbox(config_dir: &str) -> bool {
         return false;
     }
 
-    // ~/.config/abraxas/ -- full read/write
-    let config_access =
+    // ~/.local/state/abraxas/ -- full read/write
+    let state_access =
         ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_WRITE_FILE
-        | ACCESS_FS_REMOVE_FILE | ACCESS_FS_MAKE_REG | ACCESS_FS_MAKE_DIR;
-    add_path_rule(ruleset_fd, config_dir, config_access);
+        | ACCESS_FS_REMOVE_FILE | ACCESS_FS_MAKE_REG | ACCESS_FS_MAKE_DIR | truncate;
+    add_path_rule(ruleset_fd, state_dir, state_access);
+
+    // ~/.config/demiurge/ -- read for the config
+    let read_only = ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR;
+    add_path_rule(ruleset_fd, config_dir, read_only);
 
     // /dev -- read for DRM ioctls
-    let read_only = ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR;
     add_path_rule(ruleset_fd, "/dev", read_only);
 
     // /proc -- read for process info

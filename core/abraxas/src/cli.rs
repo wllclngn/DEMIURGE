@@ -200,19 +200,8 @@ fn cmd_status(lat: f64, lon: f64, paths: &config::Paths) {
         }
     }
 
-    let (min_from_sunrise, min_to_sunset) = if let Some(ref times) = st {
-        (
-            (now - times.sunrise) as f64 / 60.0,
-            (times.sunset - now) as f64 / 60.0,
-        )
-    } else {
-        (0.0, 0.0)
-    };
-
-    let temp = sigmoid::calculate_solar_temp(min_from_sunrise, min_to_sunset);
-
     println!("Mode: SOLAR");
-    println!("Target temperature: {}K", temp);
+    println!("Target temperature: {}K", sigmoid::solar_temperature(now, lat, lon));
 }
 
 fn cmd_set_location(loc_str: &str, paths: &config::Paths) -> i32 {
@@ -265,7 +254,9 @@ fn cmd_set_temp(target_temp: i32, duration_min: i32, paths: &config::Paths) -> i
     0
 }
 
-fn cmd_resume(paths: &config::Paths) {
+/// The override ended as a running daemon hears of it: By a file written,
+/// which it takes away itself.
+fn end_override(paths: &config::Paths) {
     let ovr = config::OverrideState {
         active: false,
         target_temp: 0,
@@ -274,6 +265,10 @@ fn cmd_resume(paths: &config::Paths) {
         start_temp: 0,
     };
     let _ = config::save_override(paths, &ovr);
+}
+
+fn cmd_resume(paths: &config::Paths) {
+    end_override(paths);
 
     if config::check_daemon_alive(paths) {
         println!("Resume sent. Daemon will return to solar control.");
@@ -283,7 +278,11 @@ fn cmd_resume(paths: &config::Paths) {
 }
 
 fn cmd_reset(paths: &config::Paths, init: gamma::Init) {
-    config::clear_override(paths);
+    if config::check_daemon_alive(paths) {
+        end_override(paths);
+    } else {
+        config::clear_override(paths);
+    }
 
     if let Ok(mut state) = init() {
         let _ = state.restore();

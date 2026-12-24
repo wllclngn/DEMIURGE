@@ -55,7 +55,9 @@ default = "Noto Sans 9"
 
 # The keyboard's repeat and its keymap. repeat_delay is in milliseconds
 # and repeat_rate in keys a second; 0 leaves the default, 200 ms and 25 a
-# second.
+# second. A key held in the run prompt or a menu repeats so too, and the
+# binds that step: The volume's, the brightness's and view_prev_tag and
+# view_next_tag.
 #
 # layout / variant / options: The XKB keymap, each left empty for its
 # default. options is passed through as it is (caps:escape, ctrl:nocaps,
@@ -83,7 +85,8 @@ options = []
 # seconds, 0 for never: lock_seconds starts [session]'s locker,
 # screensaver_seconds blanks the screen, and the monitors go off at the
 # first of the three dpms values. A window that inhibits idling (a video
-# playing) holds all three off.
+# playing) holds all three off, and so does an idle inhibitor held with
+# logind (systemd-inhibit --what=idle).
 [input.idle]
 lock_seconds = 0
 screensaver_seconds = 0
@@ -115,28 +118,23 @@ dpms_off_seconds = 0
 
 # What the session itself runs, each a command line as a
 # keybind's spawn takes one. `locker` is what the lock action, the idle
-# lock and the system menu start, and the one program the session lets
-# lock it. `terminal` and `editor` are what the settings action opens this
-# file in: Left empty they are $TERMINAL, else kitty, and $VISUAL or
-# $EDITOR, else the first of nvim, vim, nano and vi installed. `screenshots`
-# is the directory the screenshot action writes into, made if it is not
-# there.
+# lock, the system menu and the machine's sleep start, and the one program
+# the session lets lock it. `screenshots` is the directory the screenshot
+# action writes into, made if it is not there.
 [session]
 locker = "gordian_knot"
 sleep = "systemctl suspend"
 restart = "systemctl reboot"
 shut_down = "systemctl poweroff"
-terminal = ""
-editor = ""
 screenshots = "~/Pictures"
 
 # GNOSIS, the file manager, as it opens: Whether dotfiles are listed
 # (Ctrl+H shows and hides them), and `opener`, what opens a file, a command
-# line the file's path is added to. `places` says whether the places are
-# down its window's left, and `columns` the columns its list has beside
-# Name, in the order given, of "date", "type" and "size": A list with
-# neither the date nor the size reads neither off the disk. GNOSIS takes
-# this file again each time it is saved.
+# line the file's path is added to, but for an archive, which GNOSIS
+# extracts. `places` says whether the places are down its window's left, and
+# `columns` the columns its list has beside Name, in the order given, of
+# "date", "type" and "size": A list with neither the date nor the size reads
+# neither off the disk. GNOSIS takes this file again each time it is saved.
 [gnosis]
 show_hidden = false
 opener = "xdg-open"
@@ -151,6 +149,7 @@ commands = []
 # `tag` sends the first window of the entry's class (`class`, or the first
 # word of `cmd`) to that tag, once a session; a window of the class opened
 # later opens on the tag in view.
+
 [[startup.spawn]]
 cmd = "kitty"
 tag = "X"
@@ -185,10 +184,11 @@ mods = ["Super"]
 key = "Escape"
 action = "lock"
 
-# The system menu, as a click on the bar's logo opens it (Wayland)
+# The system menu, as a click on the bar's logo opens it: Super pressed and
+# let go by itself, with no other key, button or wheel between. Super again
+# closes it. A modifier is bound alone by naming it as the key, with no mods.
 [[keybind]]
-mods = ["Super"]
-key = "grave"
+key = "Super"
 action = "system_menu"
 
 # Tag navigation
@@ -291,11 +291,20 @@ mods = ["Super"]
 key = "minus"
 action = "zoom_out"
 
-# Minimize: Hide the window on its tag; the tag menu brings it back
+# Minimize: Hide the window on its tag; Alt+Tab or the tag menu, a click on
+# the tag in view, brings it back
 [[keybind]]
 mods = ["Super"]
 key = "h"
 action = "minimize"
+
+# Hide the window's title bar, and bring it back: DEMIURGE's, or the one an
+# app draws where it leaves that to the compositor. An app that draws its
+# own whatever it is told keeps it.
+[[keybind]]
+mods = ["Super"]
+key = "b"
+action = "toggle_title_bar"
 
 # Toggle layout
 [[keybind]]
@@ -388,6 +397,7 @@ action = "media_prev"
 # force_quit (the focused window's process), sleep (behind the lock),
 # restart and shut_down, [session]'s commands. A row shows the keys bound
 # to its action. With no [[system_menu]] the menu is this one.
+
 [[system_menu]]
 label = "About DEMIURGE"
 action = "about"

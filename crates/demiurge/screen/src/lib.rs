@@ -17,15 +17,19 @@
 // between flips: HDR_OUTPUT_METADATA, the BT.2020 colorspace and, where
 // the driver has it, 10 bits per channel, in a commit of their own. A
 // gamma ramp goes on its CRTC the same way, as GAMMA_LUT. smithay commits
-// only the properties it knows, so they stand until changed, and it
-// restores the state it found when the session ends.
+// only the properties it knows, so they stand until changed.
+//
+// As the session ends the monitors are left lit, on its last frame, for
+// whoever draws on them next (leave_lit): Their HDR and gamma are put back
+// as they were found, and nothing switches a monitor off.
 
 pub mod color;
 
 use demiurge_core::monitor::{Timing, desktop_mode, sized_mode};
 use std::collections::HashMap;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
@@ -47,7 +51,7 @@ use smithay::output::{Mode, Output, OutputModeSource, PhysicalProperties, Scale}
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
 use smithay::reexports::drm::control::property::{self, ValueType};
-use smithay::reexports::drm::control::{self, AtomicCommitFlags, Device as _, ModeTypeFlags, connector, crtc};
+use smithay::reexports::drm::control::{self, AtomicCommitFlags, Device as _, ModeTypeFlags, connector, crtc, framebuffer};
 use smithay::reexports::input::{self, AccelProfile, DeviceCapability, Led, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::utils::{Clock, DeviceFd, Monotonic, Time, Transform};
@@ -303,6 +307,47 @@ impl<D: ScreenHandler> Screen<D> {
                     tracing::warn!(output = %surface.output.name(), "power off: {}", e);
                 }
             }
+        }
+    }
+
+    /// The session ends with every monitor left as it is, lit and on its
+    /// last frame, for whoever draws on it next: Its HDR and gamma are put
+    /// back as they were found, and nothing else is committed.
+    ///
+    /// smithay switches a monitor off as its surface drops, in a blocking
+    /// commit that nvidia-drm holds for the three seconds it waits on a
+    /// flip that never comes, and puts the device back as it was found as
+    /// the device drops; a device paused is spared both. The kernel, for
+    /// its part, switches off a CRTC whose framebuffer is removed, as
+    /// smithay removes each or as the device's file closes. So the
+    /// framebuffers on the screen are let go with CLOSEFB, which leaves
+    /// each to the plane showing it, and what smithay holds of the
+    /// monitors is forgotten, for the kernel to free with the file. A
+    /// device whose VT is another's is left to that.
+    pub fn leave_lit(&mut self) {
+        for device in self.devices.values_mut().filter(|device| device.drm.is_active()) {
+            if !device.found_color() {
+                tracing::warn!("a monitor's HDR or gamma was not put back as the session ended");
+            }
+            let shown: Vec<framebuffer::Handle> = device
+                .drm
+                .plane_handles()
+                .map(|planes| planes.iter().filter_map(|&plane| device.drm.get_plane(plane).ok()?.framebuffer()).collect())
+                .unwrap_or_default();
+            device.drm.pause();
+            for (_, surface) in device.surfaces.drain() {
+                std::mem::forget(surface.compositor);
+            }
+            let mut left = 0;
+            for fb in shown {
+                match close_framebuffer(&device.drm, fb) {
+                    Ok(()) => left += 1,
+                    // Not the session's own: Another's, which stays as it is.
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                    Err(e) => tracing::warn!("a framebuffer on the screen was not let go, so its monitor goes dark with the session: {}", e),
+                }
+            }
+            tracing::info!(framebuffers = left, "the monitors are left lit on the session's last frame");
         }
     }
 
@@ -660,6 +705,31 @@ impl<D: ScreenHandler> Screen<D> {
 }
 
 impl Device {
+    // Every monitor's HDR and gamma put back as they were found: Whether
+    // all are. A commit refused for a flip in flight is tried again, the
+    // flip landing within a refresh; the tries span three at 60 Hz.
+    fn found_color(&mut self) -> bool {
+        const TRIES: u32 = 10;
+        const WAIT: Duration = Duration::from_millis(5);
+        for surface in self.surfaces.values_mut() {
+            surface.hdr_wanted = None;
+            if surface.gamma_wanted.take().is_some() {
+                surface.gamma_shown = false;
+            }
+        }
+        for _ in 0..TRIES {
+            for (&crtc, surface) in self.surfaces.iter_mut() {
+                show_hdr(&self.drm, surface);
+                show_gamma(&self.drm, crtc, surface);
+            }
+            if self.surfaces.values().all(|surface| surface.gamma_shown && surface.hdr_shown == Some(None)) {
+                return true;
+            }
+            std::thread::sleep(WAIT);
+        }
+        false
+    }
+
     // Light every connected monitor not lit yet, each at its preferred
     // mode and to the right of those lit. The probe is a full one, since
     // after a hotplug a connector's modes may not have been read yet. One
@@ -943,6 +1013,26 @@ fn show_gamma(drm: &DrmDevice, crtc: crtc::Handle, surface: &mut Surface) {
             surface.gamma = None;
             surface.gamma_shown = true;
         }
+    }
+}
+
+// DRM_IOCTL_MODE_CLOSEFB, which drm-rs has no call for: The file's hold on
+// a framebuffer let go and the framebuffer left to the plane showing it,
+// where RMFB and the file's closing switch that plane's CRTC off.
+fn close_framebuffer(drm: &DrmDevice, fb: framebuffer::Handle) -> std::io::Result<()> {
+    // struct drm_mode_closefb, and DRM_IOWR(0xD0, struct drm_mode_closefb).
+    #[repr(C)]
+    struct CloseFb {
+        fb_id: u32,
+        pad: u32,
+    }
+    const DRM_IOCTL_MODE_CLOSEFB: libc::c_ulong = 0xC008_64D0;
+    let mut closed = CloseFb { fb_id: fb.into(), pad: 0 };
+    // SAFETY: The ioctl reads a drm_mode_closefb, which `closed` is for the
+    // length of the call.
+    match unsafe { libc::ioctl(drm.as_fd().as_raw_fd(), DRM_IOCTL_MODE_CLOSEFB, &mut closed) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 

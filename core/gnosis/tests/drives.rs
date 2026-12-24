@@ -83,5 +83,7 @@ fn mount_and_unmount_go_through_the_workers_and_the_list_follows() {
 fn sizes_read_the_way_drives_are_sold() {
     assert_eq!(drives::human_size(64_000_000_000), "64 GB");
     assert_eq!(drives::human_size(1_500_000), "1.5 MB");
+    assert_eq!(drives::human_size(999_999), "1.0 MB");
+    assert_eq!(drives::human_size(9_999_999), "10 MB");
     assert_eq!(drives::human_size(512), "512 B");
 }

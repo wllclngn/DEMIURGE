@@ -1,11 +1,16 @@
 // Input from either backend, through one handler. A press that matches
 // a keybind runs as an action instead of reaching the client;
-// Ctrl+Alt+F1 to F12 (the XF86Switch_VT keysyms) switch VTs. The pointer
+// Ctrl+Alt+F1 to F12 (the XF86Switch_VT keysyms) switch VTs. A key the
+// compositor takes reaches no window to repeat it, so the compositor
+// repeats the ones that step while they are held. A modifier bound alone
+// acts as it is let go, pressed by itself with nothing between. The pointer
 // goes to the surface under it, and a press focuses the window it lands
 // on (click to focus). For mouse-look, a mouse's motion also
 // reaches the surface under the pointer as relative motion, and a surface
 // may lock the pointer in place or confine it to a region of itself while
 // it has the pointer.
+
+use std::time::Duration;
 
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
@@ -13,8 +18,10 @@ use smithay::backend::input::{
 };
 use smithay::desktop::WindowSurfaceType;
 use smithay::desktop::utils::under_from_surface_tree;
-use smithay::input::keyboard::{FilterResult, Keycode};
+use smithay::input::keyboard::{FilterResult, Keycode, ModifiersState};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle, RelativeMotionEvent};
+use smithay::reexports::calloop::RegistrationToken;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
@@ -23,6 +30,7 @@ use smithay::wayland::seat::WaylandFocus;
 use demiurge_core::Action;
 
 use crate::focus::Focus;
+use crate::menu::Kind;
 use crate::wm::{Toplevel, Wm};
 
 const SWITCH_VT_1: u32 = 0x1008_FE01;
@@ -35,6 +43,27 @@ enum Intercept {
     Menu(u32),
 }
 
+// What a held key's press did, which it does again as it repeats.
+#[derive(Clone)]
+enum Again {
+    Action(Action),
+    Prompt(u32),
+    Menu(u32),
+}
+
+// The key held that acts again while it is held.
+pub(crate) struct Held {
+    keycode: Keycode,
+    // Super, Alt, Control and Shift as its press found them.
+    mods: [bool; 4],
+    again: Again,
+    timer: Option<RegistrationToken>,
+}
+
+fn chord(mods: &ModifiersState) -> [bool; 4] {
+    [mods.logo, mods.alt, mods.ctrl, mods.shift]
+}
+
 // What lies under a point: The focus there (a surface, or an X11 window
 // as itself) and its origin, and the managed client it belongs to.
 pub struct Under {
@@ -45,7 +74,12 @@ pub struct Under {
 
 impl Wm {
     pub fn process_input<B: InputBackend>(&mut self, event: InputEvent<B>) {
-        self.input_seen();
+        // A device gone is nobody's input: A wireless mouse going to sleep
+        // would light the screen, and so would one on a monitor's own hub as
+        // that monitor is switched off.
+        if !matches!(event, InputEvent::DeviceRemoved { .. }) {
+            self.input_seen();
+        }
         match event {
             InputEvent::Keyboard { event } => self.key(event.key_code(), event.state(), event.time_msec()),
             InputEvent::PointerMotion { event } => {
@@ -73,9 +107,11 @@ impl Wm {
         if self.locked() {
             self.end_grabs();
         }
+        let ctrl = keyboard.modifier_state().ctrl;
         // The filter only decides; the action runs after input() returns,
         // since acting inside it would reenter the keyboard state input()
         // holds (handle_action can move focus).
+        let mut alone = None;
         let hit = keyboard.input::<Intercept, _>(
             self,
             keycode,
@@ -97,6 +133,10 @@ impl Wm {
                 if wm.locked() || wm.exclusive_layer.is_some() {
                     return FilterResult::Forward;
                 }
+                // A modifier bound alone acts as its key is let go, so its
+                // press goes where any modifier's does.
+                let bound = crate::keys::match_binding(&wm.bindings, mods, &handle);
+                alone = bound.filter(|bind| bind.alone).map(|bind| bind.action.clone());
                 // A menu, then the run prompt, take every key while open.
                 if wm.menu.is_some() {
                     return FilterResult::Intercept(Intercept::Menu(sym));
@@ -104,12 +144,17 @@ impl Wm {
                 if wm.prompt.is_some() {
                     return FilterResult::Intercept(Intercept::Prompt(sym));
                 }
-                match crate::keys::match_binding(&wm.bindings, mods, &handle) {
-                    Some(action) => FilterResult::Intercept(Intercept::Action(action)),
+                match bound.filter(|bind| !bind.alone) {
+                    Some(bind) => FilterResult::Intercept(Intercept::Action(bind.action.clone())),
                     None => FilterResult::Forward,
                 }
             },
         );
+        // Ctrl has its say in what a drag does (action_choice), and the window
+        // under it is asked again as it hears of the pointer.
+        if self.carrying && keyboard.modifier_state().ctrl != ctrl {
+            self.pointer_to(self.pointer_location, time);
+        }
         // An Alt+Tab cycle ends as its modifier is let go; the release still
         // reaches the window, which saw the press.
         if state == KeyState::Released && self.cycle.is_some() {
@@ -118,17 +163,112 @@ impl Wm {
                 self.finish_cycle();
             }
         }
-        match hit {
-            Some(Intercept::Action(action)) => self.handle_action(&action),
-            Some(Intercept::Prompt(sym)) => self.prompt_key(sym),
-            Some(Intercept::Menu(sym)) => self.menu_key(sym),
+        // A held key repeats until it is let go, another key is pressed or
+        // a modifier it was pressed with is let go.
+        let mods = chord(&keyboard.modifier_state());
+        if state == KeyState::Pressed || self.held.as_ref().is_some_and(|held| held.keycode == keycode || held.mods != mods) {
+            self.let_go();
+        }
+        let again = match hit {
+            Some(Intercept::Action(action)) => {
+                self.handle_action(&action);
+                action.repeats().then_some(Again::Action(action))
+            }
+            Some(Intercept::Prompt(sym)) => self.prompt_key(sym).then_some(Again::Prompt(sym)),
+            Some(Intercept::Menu(sym)) => self.menu_key(sym).then_some(Again::Menu(sym)),
             Some(Intercept::Vt(vt)) => {
                 if let Some(rt) = self.runtime.as_mut() {
                     rt.backend.change_vt(vt);
                 }
+                None
             }
-            None => {}
+            None => None,
+        };
+        if let Some(again) = again {
+            self.hold(Held { keycode, mods, again, timer: None });
         }
+        // A modifier bound alone is armed as it goes down with no other key
+        // and no button held, and any key pressed after it disarms it.
+        match state {
+            KeyState::Pressed => {
+                let held = |wm: &Wm| wm.drag.is_some() || wm.seat.get_pointer().is_some_and(|pointer| pointer.is_grabbed());
+                self.tap = alone.filter(|_| keyboard.pressed_keys().len() == 1 && !held(self)).map(|action| (keycode, action));
+            }
+            KeyState::Released => {
+                if let Some((_, action)) = self.tap.take_if(|(armed, _)| *armed == keycode) {
+                    self.tapped(&action);
+                }
+            }
+        }
+    }
+
+    // A modifier bound alone was pressed and let go by itself: Its bind
+    // acts where a key's would, under no lock, layer, menu or prompt. The
+    // one that opens Tux's menu closes it too, the menu or what it asks.
+    fn tapped(&mut self, action: &Action) {
+        if self.locked() || self.exclusive_layer.is_some() {
+            return;
+        }
+        match self.menu.as_ref().map(|open| open.kind) {
+            None if self.prompt.is_none() => self.handle_action(action),
+            Some(Kind::System | Kind::Asking) if matches!(action, Action::SystemMenu) => self.close_menu(),
+            _ => {}
+        }
+    }
+
+    // The key just pressed acts again while it is held: After
+    // [input.keyboard]'s delay, then at its rate.
+    fn hold(&mut self, mut held: Held) {
+        if let Some(rt) = self.runtime.as_ref() {
+            held.timer = rt
+                .handle
+                .insert_source(Timer::from_duration(self.repeat.0), |_, _, wm| {
+                    wm.key_repeat().map_or(TimeoutAction::Drop, TimeoutAction::ToDuration)
+                })
+                .ok();
+        }
+        self.held = Some(held);
+    }
+
+    // The held key repeats no more.
+    fn let_go(&mut self) {
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        if let (Some(timer), Some(rt)) = (held.timer, self.runtime.as_ref()) {
+            rt.handle.remove(timer);
+        }
+    }
+
+    /// The held key acts again, as its timer calls for: The wait until it
+    /// next does, and none once no key is held or what it acted on is gone,
+    /// the menu closed, the prompt run or the session locked.
+    pub fn key_repeat(&mut self) -> Option<Duration> {
+        let again = self.held.as_ref()?.again.clone();
+        // Its own again only where a press of it would still be, in the
+        // filter's order: The lock or a layer, a menu, the prompt, a bind.
+        let ours = !self.locked() && self.exclusive_layer.is_none();
+        let (menu, prompt) = (self.menu.is_some(), self.prompt.is_some());
+        let acted = ours
+            && match again {
+                Again::Menu(sym) => self.menu_key(sym),
+                Again::Prompt(sym) => !menu && self.prompt_key(sym),
+                Again::Action(action) => {
+                    let bound = !menu && !prompt;
+                    // A step whose commands still run is not started again
+                    // over them: The key repeats as fast as they finish.
+                    if bound && self.notices_due == 0 {
+                        self.handle_action(&action);
+                    }
+                    bound
+                }
+            };
+        if !acted {
+            // Its timer ends with this None.
+            self.held = None;
+            return None;
+        }
+        Some(self.repeat.1)
     }
 
     // Motion toward `to`: Its relative part, from a mouse, to the surface
@@ -243,7 +383,12 @@ impl Wm {
         let focus = if held { None } else { self.under(self.pointer_location).map(|u| (u.focus, u.origin)) };
         let entered = focus.as_ref().and_then(|(f, _)| f.wl_surface().map(|s| s.into_owned()));
         let motion = MotionEvent { location: self.pointer_location, serial: SERIAL_COUNTER.next_serial(), time };
-        pointer.motion(self, focus, &motion);
+        pointer.motion(self, focus.clone(), &motion);
+        // The grab of a menu its client has closed ends on a motion and
+        // keeps it, the pointer left where it was: It is moved again.
+        if pointer.current_location() != self.pointer_location {
+            pointer.motion(self, focus, &motion);
+        }
         pointer.frame(self);
         if let Some(surface) = entered {
             self.activate_constraint(&surface, &pointer);
@@ -261,6 +406,8 @@ impl Wm {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+        // A modifier held over a button is not let go by itself.
+        self.tap = None;
         // Under the lock a press is the lock's: It reaches no grab, and
         // below neither the bar, a title bar nor a window to drag.
         let locked = self.locked();
@@ -313,6 +460,8 @@ impl Wm {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+        // Nor one held over the wheel.
+        self.tap = None;
         // A menu holds the pointer: The wheel is its own, and no window's.
         let turned = event
             .amount(Axis::Vertical)

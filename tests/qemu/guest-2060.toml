@@ -1,0 +1,57 @@
+# DEMIURGE's VM with archd's RTX 2060 given to it, for what virtio-gpu cannot
+# answer: nvidia's driver under a session, its scanout, its gamma ramps and a
+# logout on its heads. tests/qemu/card_suite.py boots it, or the same image
+# with a virtio-gpu in the card's place, and tests/qemu/card.py takes the card
+# from the host and gives it back.
+# `prism vm --help` explains every key.
+name = "demiurge-2060"
+
+[image]
+disk = "20G"
+packages = [
+    # What a session draws, listens and logs in with, as guest.toml has it.
+    "python", "pango", "cairo", "libxkbcommon", "librsvg", "polkit", "noto-fonts", "ttf-dejavu",
+    "mesa", "libinput", "seatd", "xorg-xwayland", "greetd", "cage",
+    # The card: nvidia's modules for the image's kernel, the driver, and what
+    # gives a Wayland client's EGL its buffers.
+    "nvidia-open", "nvidia-utils", "egl-wayland",
+]
+steps = [
+    # The account the greeter logs in, TEST_USER and TEST_PASSWORD in
+    # tests/qemu/guest.py. The installer brings GORDIAN KNOT's PAM service.
+    "sudo useradd -m gk && echo gk:knot-test-pw | sudo chpasswd",
+    # seatd, for the sessions started over ssh, as in guest.toml.
+    "sudo mkdir -p /etc/systemd/system/seatd.service.d && printf '[Service]\\nReadWritePaths=/run\\n' | sudo tee /etc/systemd/system/seatd.service.d/run.conf >/dev/null",
+    "sudo systemctl enable seatd && sudo usermod -aG seat arch",
+]
+rebooted = [
+    "timeout 20 sh -c 'until test -S /run/seatd.sock; do sleep 0.2; done'",
+    # The modules are built for one kernel, and it is the one that boots.
+    "modinfo nvidia_drm >/dev/null",
+]
+
+[machine]
+memory = "4G"
+cpus = 8
+qemu = [
+    # PCI Express, with a root port for the card alone, as it has on archd.
+    # The PS/2 mouse is a relative one, as in guest.toml.
+    "-machine", "q35,vmport=off",
+    "-device", "pcie-root-port,id=card,chassis=1",
+    "-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0",
+    "-qmp", "unix:{run}/qmp.sock,server=on,wait=off",
+]
+
+[run]
+bound = 1200
+push = ["../.."]
+qemu = [
+    # The card's IOMMU group whole: The GPU, its HDMI audio, its USB and its
+    # UCSI controller. archd boots on the card, so the ROM it shows is the
+    # firmware's copy, which under UEFI is none: The guest's firmware is given
+    # no ROM to run, and the monitor stays dark until nvidia's driver lights it.
+    "-device", "vfio-pci,host=0000:06:00.0,bus=card,addr=0.0,multifunction=on,rombar=0",
+    "-device", "vfio-pci,host=0000:06:00.1,bus=card,addr=0.1",
+    "-device", "vfio-pci,host=0000:06:00.2,bus=card,addr=0.2",
+    "-device", "vfio-pci,host=0000:06:00.3,bus=card,addr=0.3",
+]

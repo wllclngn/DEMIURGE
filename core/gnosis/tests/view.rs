@@ -3,7 +3,7 @@
 // is drawn from a snapshot. `DEMIURGE_RENDERS=DIR cargo test -p gnosis-core
 // --test view` keeps the windows drawn here as PNGs in DIR.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use demiurge_core::config::Config;
@@ -16,7 +16,7 @@ use gnosis::view::{Act, EDGE, Edge, Mods, Part, View, bytes};
 
 #[path = "common/snapshots.rs"]
 mod snapshots;
-use snapshots::{carried, drawn, keep_drawn, menu_drawn, names, read, until};
+use snapshots::{carried, drawn, keep_drawn, many, menu_drawn, menu_rows, names, read, until};
 #[path = "common/theme.rs"]
 mod theme;
 use theme::{FOLDER, TEXT, UNKNOWN};
@@ -32,6 +32,8 @@ const RETURN: u32 = 0xff0d;
 const BACKSPACE: u32 = 0xff08;
 const DELETE: u32 = 0xffff;
 const TAB: u32 = 0xff09;
+// What Shift+Tab types: ISO_Left_Tab.
+const BACK_TAB: u32 = 0xfe20;
 const ESCAPE: u32 = 0xff1b;
 const F2: u32 = 0xffbf;
 const F4: u32 = 0xffc1;
@@ -103,7 +105,12 @@ fn last_in_sight(view: &View, snapshot: &Snapshot) -> usize {
     (0..view.size().1).rev().find_map(row).expect("a row in sight")
 }
 
-// The window drawn and kept, for a look at it.
+// The most there is of red in a line of text's height from a point of the
+// window on, so far across: How bright what is written there is.
+fn ink(pixel: &impl Fn(f64, f64) -> (u8, u8, u8), (x, y): (f64, f64), across: i32) -> u8 {
+    (0..across).flat_map(|dx| (-7..=7).map(move |dy| (dx, dy))).map(|(dx, dy)| pixel(x + f64::from(dx), y + f64::from(dy)).0).max().unwrap()
+}
+
 #[test]
 fn a_press_asks_the_back_for_what_it_falls_on() {
     let tmp = folder();
@@ -268,13 +275,12 @@ fn the_search_is_typed_and_the_address_is_gone_to() {
     assert_eq!(key(&mut view, DOWN, "", PLAIN, &snapshot), Act::Ask(Request::Step { by: 1, extend: false }));
 
     // A path typed from a tilde is from the home.
-    if let Some(home) = std::env::var_os("HOME") {
-        press(&mut view, Part::Address, PLAIN, Instant::now(), &snapshot);
-        for typed in "~/there".chars() {
-            letter(&mut view, typed, PLAIN, &snapshot);
-        }
-        assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &snapshot), Act::Ask(Request::Open(Path::new(&home).join("there"))));
+    let home = std::env::var_os("HOME").expect("HOME");
+    press(&mut view, Part::Address, PLAIN, Instant::now(), &snapshot);
+    for typed in "~/there".chars() {
+        letter(&mut view, typed, PLAIN, &snapshot);
     }
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &snapshot), Act::Ask(Request::Open(Path::new(&home).join("there"))));
 }
 
 #[test]
@@ -423,9 +429,12 @@ fn the_columns_beside_name_give_way_as_the_window_narrows() {
     }
     assert_eq!(gave, [[true, true, true, true], [true, true, false, true], [true, false, false, true]]);
     assert!(narrowest >= 200, "Name was left {narrowest} wide beside other columns");
-    // At the window's least a row is its name and its size.
+    // At the window's least a row is its name and its size, which a
+    // folder's has not.
     let pixel = drawn(&view, &snapshot, "gnosis-view-narrow.png");
-    let _ = pixel;
+    let size = view.middle(Part::Column(Column::Size), &snapshot).unwrap().0;
+    let written = |row: usize| [ink(&pixel, on_name(&view, row, &snapshot), 40) > 0x30, ink(&pixel, (size, on_name(&view, row, &snapshot).1), 30) > 0x30];
+    assert_eq!([written(2), written(0)], [[true, true], [true, false]], "the name and the size of file2.txt and of Alpha");
     assert_eq!(press(&mut view, Part::Column(Column::Size), PLAIN, Instant::now(), &snapshot), Act::Ask(Request::Order(Order { by: Column::Size, descending: true, ..snapshot.order })));
 }
 
@@ -719,16 +728,23 @@ fn what_is_drawn_is_the_snapshot() {
     assert!(!red(pixel(light.0, light.1)));
     assert_eq!(pixel(selected.0, selected.1), accent);
 
-    // What is searched for is drawn where it was typed, and a folder with
-    // nothing in it says so.
+    // What is searched for is drawn where it was typed, brighter than the
+    // hint before it, and a folder with nothing in it says so.
+    let y = view.middle(Part::Search, &snapshot).unwrap().1;
+    let left = (0..view.size().0).map(f64::from).find(|&x| view.at(x, y, &snapshot) == Some(Part::Search)).unwrap();
+    let hint = ink(&pixel, (left + 8.0, y), 30);
     back.ask(Request::Filter("fi".into()));
     let found = until(&back, "filtered", |snapshot| snapshot.filter == "fi");
     view.took(&found);
-    let _ = drawn(&view, &found, "gnosis-view-search.png");
+    let typed = ink(&drawn(&view, &found, "gnosis-view-search.png"), (left + 8.0, y), 30);
+    assert!(hint > 0x30 && typed > hint + 0x20, "the search is drawn as bright as {typed:#x}, its hint {hint:#x}");
     back.ask(Request::Open(tmp.path().join("Alpha")));
     let empty = until(&back, "the empty folder", |snapshot| snapshot.dir.ends_with("Alpha") && snapshot.reading == Reading::Done);
     view.took(&empty);
-    let _ = drawn(&view, &empty, "gnosis-view-empty.png");
+    let pixel = drawn(&view, &empty, "gnosis-view-empty.png");
+    let x = view.middle(Part::List, &empty).unwrap().0;
+    let mut lines = (0..view.size().1).map(f64::from).filter(|&y| view.at(x, y, &empty) == Some(Part::List));
+    assert!(lines.any(|y| (-40..40).any(|dx| pixel(x + f64::from(dx), y).0 > 0x30)), "an empty folder says nothing");
 }
 
 #[test]
@@ -737,7 +753,9 @@ fn a_count_of_bytes_is_shown_in_its_unit() {
     assert_eq!(bytes(1023), "1023 B");
     assert_eq!(bytes(1024), "1.0 KB");
     assert_eq!(bytes(2000), "2.0 KB");
+    assert_eq!(bytes(10 * 1024 - 1), "10 KB");
     assert_eq!(bytes(15 * 1024), "15 KB");
+    assert_eq!(bytes(1024 * 1024 - 1), "1.0 MB");
     assert_eq!(bytes(3 * 1024 * 1024 + 300 * 1024), "3.3 MB");
     assert_eq!(bytes(u64::MAX), "16384 PB");
 }
@@ -876,22 +894,10 @@ fn what_the_back_asks_is_answered_on_a_sheet_and_nowhere_else() {
     keep_drawn(&view, &clash, "gnosis-view-sheet-narrow.png");
 }
 
-// So many files in a folder of their own, to make a job of.
-fn many(count: usize) -> (tempfile::TempDir, Vec<PathBuf>) {
-    let tmp = tempfile::tempdir().unwrap();
-    let files = (0..count)
-        .map(|n| {
-            let path = tmp.path().join(format!("f{n:05}"));
-            std::fs::write(&path, [n as u8; 4096]).unwrap();
-            path
-        })
-        .collect();
-    (tmp, files)
-}
-
 #[test]
 fn a_job_running_is_told_in_the_status_bar_and_stopped_from_it() {
-    let (_from, files) = many(3000);
+    let from = tempfile::tempdir().unwrap();
+    let files = many(from.path(), 3000);
     let tmp = folder();
     let back = start(tmp.path());
     let shown = read(&back);
@@ -1265,11 +1271,9 @@ fn a_fields_text_is_the_clipboards_and_its_caret_goes_a_word() {
     assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &one), rename("file10.txt", "renamed.txt"));
 }
 
-// The most there is of red on a row's name: How bright its letters are.
+// How bright a row's name is.
 fn name_ink(view: &View, snapshot: &Snapshot, row: usize, name: &str) -> u8 {
-    let (x, y) = on_name(view, row, snapshot);
-    let pixel = drawn(view, snapshot, name);
-    (0..60).flat_map(|dx| (-7..=7).map(move |dy| (dx, dy))).map(|(dx, dy)| pixel(x + f64::from(dx), y + f64::from(dy)).0).max().unwrap()
+    ink(&drawn(view, snapshot, name), on_name(view, row, snapshot), 60)
 }
 
 #[test]
@@ -1562,19 +1566,6 @@ fn rows_and_places_wear_the_icons_of_the_theme_the_config_names() {
     assert_eq!(begins(&at, FOLDER, 190, 260, mid(&view, "beta")), Some(left));
 }
 
-// The rows of the menu open: Each one's label and whether it can be
-// chosen, a line's empty and not.
-fn menu_rows(view: &View) -> Vec<(String, bool)> {
-    let menu = view.menu().expect("a menu open");
-    menu.rows()
-        .iter()
-        .map(|row| match row {
-            menu::Row::Item(item) => (item.label.clone(), !item.disabled),
-            _ => (String::new(), false),
-        })
-        .collect()
-}
-
 // A point of the open menu's panel over its row `row`.
 fn over_row(view: &View, row: usize) -> (i32, i32) {
     let menu = view.menu().expect("a menu open");
@@ -1614,6 +1605,28 @@ fn the_right_button_hangs_the_menu_of_what_it_falls_on() {
     view.set_can_paste(true);
     right(&mut view, Part::Row(0), &shown);
     assert_eq!(menu_rows(&view), [can("Open"), line(), can("Cut"), can("Copy"), can("Paste"), line(), can("Move to Trash"), can("Rename")]);
+
+    // An archive's is extracted, and so is one spelled in capitals; a folder
+    // of an archive's name is a folder.
+    let packs = tempfile::tempdir().unwrap();
+    std::fs::create_dir(packs.path().join("box.zip")).unwrap();
+    for name in ["pack.tar.xz", "PHOTOS.ZIP"] {
+        std::fs::write(packs.path().join(name), b"").unwrap();
+    }
+    let kept = start(packs.path());
+    let packed = until(&kept, "read", |snapshot| snapshot.len() == 3 && snapshot.reading == Reading::Done);
+    view.took(&packed);
+    assert_eq!(names(&packed), ["box.zip", "pack.tar.xz", "PHOTOS.ZIP"]);
+    right(&mut view, Part::Row(0), &packed);
+    assert_eq!(menu_rows(&view)[1], line());
+    for row in [1, 2] {
+        right(&mut view, Part::Row(row), &packed);
+        assert_eq!(menu_rows(&view), [can("Open"), can("Extract"), line(), can("Cut"), can("Copy"), line(), can("Move to Trash"), can("Rename")], "row {row}");
+    }
+    key(&mut view, DOWN, "", PLAIN, &packed);
+    key(&mut view, DOWN, "", PLAIN, &packed);
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &packed), Act::Ask(Request::Extract));
+    view.took(&shown);
 
     // A row among several selected keeps them, and is not renamed alone.
     back.ask(Request::SelectAll);
@@ -1759,4 +1772,138 @@ fn a_menu_is_chosen_from_and_picked_by_its_keys_and_by_the_pointer() {
     assert_eq!(key(&mut view, MENU, "", PLAIN, &shown), Act::Menu);
     assert_eq!(menu_rows(&view)[0].0, "Show Hidden Files");
     assert_eq!(chosen(&view), Some(0));
+}
+
+// Tab takes the keys from the list to the places' side, and Tab, Shift+Tab,
+// Escape or a press brings them back. There Up and Down go along the
+// places, Return opens the one the keys are on, Menu and Shift+F10 hang its
+// menu from under its row, and the list's own keys do nothing. The row the
+// keys are on is ringed, and what is selected in the list lies on grey as
+// it does in a window without the keyboard.
+#[test]
+fn tab_takes_the_keys_to_the_places_side_and_back() {
+    let tmp = folder();
+    let back = start(tmp.path());
+    read(&back);
+    back.ask(Request::Select { row: 3, how: Select::Only, rows: back.snapshot().rows });
+    let shown = until(&back, "selected, the places read", |snapshot| snapshot.selected == 1 && snapshot.places.len() >= 2);
+    let mut view = view();
+    view.took(&shown);
+    let (rows, last, now) = (shown.rows, shown.places.len() - 1, Instant::now());
+    let place = |nth: usize| Act::Ask(Request::Open(shown.places[nth].dir.clone()));
+    let step = Act::Ask(Request::Step { by: 1, extend: false });
+    let accent = (0xe5, 0xa9, 0x3d);
+    let selected = view.middle(Part::Row(3), &shown).unwrap();
+    // A point of the line that rings a place: The middle of its top.
+    let top_of = |view: &View, nth: usize| {
+        let (x, mid) = view.middle(Part::Place(nth), &shown).expect("the place");
+        (x, mid - view.row_height() / 2.0 + 1.0)
+    };
+    let (first, second) = (top_of(&view, 0), top_of(&view, 1));
+
+    // In the list Down steps the cursor, what is selected lies on the
+    // accent and no place is ringed. Tab with Ctrl or Alt is no Tab of
+    // GNOSIS's, and leaves the keys there.
+    for mods in [CTRL, ALT] {
+        assert_eq!(key(&mut view, TAB, "\t", mods, &shown), Act::None);
+    }
+    assert_eq!(key(&mut view, DOWN, "", PLAIN, &shown), step);
+    let pixel = drawn(&view, &shown, "gnosis-view-side-list.png");
+    assert_eq!(pixel(selected.0, selected.1), accent);
+    let bare = pixel(first.0, first.1);
+    assert_eq!(pixel(second.0, second.1), bare);
+    // A point of a ring is the accent laid over the ground: Redder than it
+    // is blue, as the ground is not.
+    let ringed = |at: (u8, u8, u8)| at != bare && at.0 > at.2.saturating_add(40);
+
+    // Tab: The keys are on the first place, the folder shown being none of
+    // them. It is ringed in the accent, and the list's bar is grey.
+    assert_eq!(key(&mut view, TAB, "\t", PLAIN, &shown), Act::Dirty);
+    let pixel = drawn(&view, &shown, "gnosis-view-side-keys.png");
+    assert!(ringed(pixel(first.0, first.1)), "the place the keys are on is not ringed in the accent: {:?} where it was {bare:?}", pixel(first.0, first.1));
+    assert_eq!(pixel(second.0, second.1), bare);
+    assert_ne!(pixel(selected.0, selected.1), accent, "the list's bar is the accent's while the side has the keys");
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &shown), place(0));
+
+    // Up from the first stays there; Down goes along, and stays on the last.
+    assert_eq!(key(&mut view, UP, "", PLAIN, &shown), Act::None);
+    assert_eq!(key(&mut view, DOWN, "", PLAIN, &shown), Act::Dirty);
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &shown), place(1));
+    let pixel = drawn(&view, &shown, "gnosis-view-side-second.png");
+    assert_eq!(pixel(first.0, first.1), bare);
+    assert!(ringed(pixel(second.0, second.1)), "the second place is not ringed: {:?}", pixel(second.0, second.1));
+    for _ in 0..last {
+        key(&mut view, DOWN, "", PLAIN, &shown);
+    }
+    assert_eq!(key(&mut view, DOWN, "", PLAIN, &shown), Act::None);
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &shown), place(last));
+
+    // The list's own keys wait for the list. What goes between folders and
+    // reads the one shown again does so from the side too.
+    for (sym, text, mods) in
+        [(DELETE, "\x7f", PLAIN), (F2, "", PLAIN), ('a' as u32, "a", CTRL), ('c' as u32, "c", CTRL), ('v' as u32, "v", CTRL), ('b' as u32, "b", PLAIN), (SPACE, " ", CTRL), (HOME, "", PLAIN), (PAGE_DOWN, "", PLAIN), (TAB, "\t", CTRL), (TAB, "\t", ALT)]
+    {
+        assert_eq!(key(&mut view, sym, text, mods, &shown), Act::None, "the key {sym:#x}");
+    }
+    assert_eq!(key(&mut view, F5, "", PLAIN, &shown), Act::Ask(Request::Reload));
+    assert_eq!(key(&mut view, UP, "", ALT, &shown), Act::Ask(Request::Up));
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &shown), place(last), "the keys left the side");
+
+    // Menu and Shift+F10 hang the place's menu from under its row, its
+    // first row chosen. Return picks it, Escape closes it, and the keys are
+    // the side's after either.
+    assert_eq!(key(&mut view, MENU, "", PLAIN, &shown), Act::Menu);
+    assert_eq!(menu_rows(&view), [("Open".to_string(), true), (String::new(), false), ("Paste".to_string(), false)]);
+    assert_eq!(view.menu().unwrap().selected, Some(0));
+    let (_, mid) = view.middle(Part::Place(last), &shown).unwrap();
+    let (_, top, _, h) = view.hung().unwrap().from;
+    assert_eq!(h, view.row_height().round() as i32);
+    assert!((f64::from(top) - (mid - view.row_height() / 2.0)).abs() <= 1.0, "hung from {top}, the place's middle at {mid}");
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &shown), place(last));
+    assert_eq!(key(&mut view, F10, "", SHIFT, &shown), Act::Menu);
+    assert_eq!(key(&mut view, ESCAPE, "", PLAIN, &shown), Act::None);
+    assert!(view.menu().is_none());
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &shown), place(last));
+
+    // Shift+Tab, Tab again and Escape give the keys back to the list, and a
+    // second Tab in the list takes them to the side again.
+    for (sym, mods) in [(BACK_TAB, SHIFT), (TAB, SHIFT), (TAB, PLAIN), (ESCAPE, PLAIN)] {
+        assert_eq!(key(&mut view, sym, "", mods, &shown), Act::Dirty, "the key {sym:#x} out");
+        assert_eq!(key(&mut view, DOWN, "", PLAIN, &shown), step, "the key {sym:#x} left the keys on the side");
+        assert_eq!(key(&mut view, TAB, "\t", PLAIN, &shown), Act::Dirty);
+        assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &shown), place(0));
+    }
+    let pixel = drawn(&view, &shown, "gnosis-view-side-again.png");
+    assert!(ringed(pixel(first.0, first.1)));
+
+    // A press takes them back too, but for one on the strip, and so does a
+    // field entered by its key and the right button's menu.
+    assert_eq!(press(&mut view, Part::Strip, PLAIN, now, &shown), Act::Move);
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &shown), place(0));
+    assert_eq!(press(&mut view, Part::Row(1), PLAIN, now, &shown), Act::Ask(Request::Select { row: 1, how: Select::Only, rows }));
+    assert_eq!(key(&mut view, DOWN, "", PLAIN, &shown), step);
+    key(&mut view, TAB, "\t", PLAIN, &shown);
+    assert_eq!(key(&mut view, F4, "", PLAIN, &shown), Act::Dirty);
+    assert_eq!(key(&mut view, ESCAPE, "", PLAIN, &shown), Act::Dirty);
+    assert_eq!(key(&mut view, DOWN, "", PLAIN, &shown), step);
+    key(&mut view, TAB, "\t", PLAIN, &shown);
+    assert_eq!(right(&mut view, Part::Place(1), &shown), Act::Menu);
+    key(&mut view, ESCAPE, "", PLAIN, &shown);
+    assert_eq!(key(&mut view, DOWN, "", PLAIN, &shown), step);
+    let pixel = drawn(&view, &shown, "gnosis-view-side-left.png");
+    assert_eq!((pixel(first.0, first.1), pixel(selected.0, selected.1)), (bare, accent));
+
+    // Tab begins on the place the folder shown is, where it is one.
+    back.ask(Request::Open(shown.places[1].dir.clone()));
+    let there = until(&back, "the second place shown", |snapshot| snapshot.dir == shown.places[1].dir && snapshot.reading == Reading::Done);
+    view.took(&there);
+    assert_eq!(key(&mut view, TAB, "\t", PLAIN, &there), Act::Dirty);
+    assert_eq!(key(&mut view, UP, "", PLAIN, &there), Act::Dirty);
+    assert_eq!(key(&mut view, RETURN, "\r", PLAIN, &there), place(0));
+
+    // With no places shown Tab takes the keys nowhere.
+    let mut sideless = View::new(&shaped(false, &["date", "type", "size"])).expect("the view");
+    sideless.took(&shown);
+    assert_eq!(key(&mut sideless, TAB, "\t", PLAIN, &shown), Act::None);
+    assert_eq!(key(&mut sideless, DOWN, "", PLAIN, &shown), step);
 }

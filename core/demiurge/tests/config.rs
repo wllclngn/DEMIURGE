@@ -1,5 +1,7 @@
 // The config read: The user's own, else the system's (DEMIURGE's package
-// puts its default under $XDG_CONFIG_DIRS), else the defaults.
+// puts its default under $XDG_CONFIG_DIRS), else the defaults. And where
+// each lies: settings.toml, with v0.10.0's config.toml read in its place
+// until the compositor renames it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,6 +59,8 @@ fn with_neither_the_defaults_load() {
     let dir = Dir::new("neither");
     let cfg = config::load(&dir.paths()).expect("the defaults load");
     assert_eq!(cfg.general.tags, ["X", "Y", "Z"]);
+    assert_eq!(cfg.general.default_layout, "floating");
+    assert!(cfg.keybinds.is_empty());
 }
 
 #[test]
@@ -73,6 +77,9 @@ fn a_config_given_by_path_stands_alone() {
     let paths = Paths::with_config(dir.write("system.toml", "[general]\ntags = [\"A\"]\n").join("user.toml"));
     let cfg = config::load(&paths).expect("the defaults load");
     assert_eq!(cfg.general.tags, ["X", "Y", "Z"]);
+    // And has a folder to watch for its save where only its name was given.
+    let here = std::env::current_dir().expect("the test's folder");
+    assert_eq!(Paths::with_config("settings.toml".into()).config_file, here.join("settings.toml"));
 }
 
 // [session] names the session's programs, [[system_menu]] the system menu's
@@ -90,7 +97,6 @@ logo = "~/logo.png"
 [session]
 locker = "swaylock -f"
 sleep = "loginctl suspend"
-terminal = "foot"
 
 [[system_menu]]
 label = "Files"
@@ -113,7 +119,6 @@ confirm = true
         ("swaylock -f", "loginctl suspend", "systemctl reboot"),
         "a command named is not the session's, or one left out is not the shipped one"
     );
-    assert_eq!((config.session.terminal.as_str(), config.session.editor.as_str()), ("foot", ""));
     let rows = config.system_menu_rows();
     let listed: Vec<_> = rows.iter().map(|row| (row.label.as_str(), row.action.as_str(), row.args.as_deref(), row.confirm, row.separator)).collect();
     assert_eq!(
@@ -129,10 +134,11 @@ confirm = true
     assert_eq!(config.system_menu_rows(), config::default_system_menu(), "a config listing no menu does not show the shipped one");
 }
 
-// A row of the system menu that could not run, and a session command left
-// blank, are refused as a keybind's unknown action is.
+// A row of the system menu that could not run, a command or a directory left
+// blank and a week from no day it can start on are refused, each by its
+// name, as a keybind's unknown action is.
 #[test]
-fn a_menu_row_or_a_session_command_that_cannot_run_is_refused() {
+fn what_cannot_be_carried_out_is_refused() {
     let dir = Dir::new("refused");
     for (toml, said) in [
         ("[[system_menu]]\nlabel = \"X\"\naction = \"nope\"\n", "system_menu[0]: unknown action 'nope'"),
@@ -140,6 +146,9 @@ fn a_menu_row_or_a_session_command_that_cannot_run_is_refused() {
         ("[[system_menu]]\nseparator = true\nlabel = \"X\"\n", "system_menu[0]: a separator takes no label or action"),
         ("[session]\nlocker = \" \"\n", "session.locker: command must not be empty"),
         ("[session]\nshut_down = \"\"\n", "session.shut_down: command must not be empty"),
+        ("[session]\nscreenshots = \" \"\n", "session.screenshots"),
+        ("[gnosis]\nopener = \"\"\n", "gnosis.opener"),
+        ("[bar]\nweek_starts = \"friday\"\n", "bar.week_starts"),
     ] {
         dir.write("user.toml", toml);
         let err = config::load(&dir.paths()).expect_err("a config that cannot run was let pass");
@@ -152,6 +161,8 @@ fn a_menu_row_or_a_session_command_that_cannot_run_is_refused() {
 #[test]
 fn the_shipped_config_spells_out_the_shipped_session() {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.default.toml");
+    let text = fs::read_to_string(&shipped).expect("the shipped config");
+    assert!(!text.contains("border_width") && !text.contains("focus_model"), "the shipped config sets a key that left");
     let config = config::load(&Paths::with_config(shipped)).expect("the shipped config loads");
     assert_eq!(config.system_menu, config::default_system_menu(), "the shipped config's menu is not the shipped menu");
     let session = config::Config::default().session;
@@ -161,6 +172,8 @@ fn the_shipped_config_spells_out_the_shipped_session() {
     );
     assert_eq!(config.bar.logo, "tux");
     assert!(config.keybinds.iter().any(|bind| bind.action == "system_menu"), "the shipped config binds no key to the system menu");
+    let locks = |bind: &config::Keybind| bind.mods == ["Super"] && bind.key == "Escape" && bind.action == "lock";
+    assert!(config.keybinds.iter().any(locks), "the shipped config does not lock on Super+Escape");
     assert_eq!(config.session.screenshots, session.screenshots);
     let (gnosis, shipped) = (config::Config::default().gnosis, &config.gnosis);
     assert_eq!((shipped.show_hidden, &shipped.opener), (gnosis.show_hidden, &gnosis.opener));
@@ -191,15 +204,16 @@ fn the_columns_of_gnosis_are_those_there_are_each_once() {
     assert!(twice.contains("gnosis.columns") && twice.contains("twice"), "{twice}");
 }
 
-// Keys that left with what read them, the X11 stack's bell and idle timeout
-// and the sidebar of the GNOSIS before, are passed over where a config still
-// sets them, and the keys beside them are read.
+// Keys that left with what read them, the X11 stack's borders, focus, bell
+// and idle timeout and the sidebar of the GNOSIS before, are passed over
+// where a config still sets them, and the keys beside them are read.
 #[test]
 fn a_config_still_setting_keys_that_left_loads() {
     let dir = Dir::new("left");
     dir.write(
         "user.toml",
-        "[input.keyboard]\nrepeat_delay = 250\n\n[input.bell]\nenabled = false\nvolume = 50\n\n\
+        "[general]\nborder_width = 0\nfocus_model = \"click\"\n\n\
+         [input.keyboard]\nrepeat_delay = 250\n\n[input.bell]\nenabled = false\nvolume = 50\n\n\
          [gordian_knot]\nidle_timeout_seconds = 300\n\n[gnosis]\nsidebar = true\nplaces = false\n",
     );
     let cfg = config::load(&dir.paths()).expect("a config setting keys that left loads");
@@ -207,7 +221,7 @@ fn a_config_still_setting_keys_that_left_loads() {
 }
 
 // Where screenshots go: ~/Pictures unless the config names another
-// directory, a leading ~/ the user's home, and a blank one refused.
+// directory, a leading ~/ the user's home.
 #[test]
 fn the_screenshots_directory_is_the_configs() {
     let dir = Dir::new("screenshots");
@@ -219,22 +233,18 @@ fn the_screenshots_directory_is_the_configs() {
 
     let file = dir.0.join("config.toml");
     fs::write(&file, "[session]\nscreenshots = \"/var/shots\"\n").unwrap();
-    let config = config::load(&Paths::with_config(file.clone())).expect("a config naming its screenshots directory");
+    let config = config::load(&Paths::with_config(file)).expect("a config naming its screenshots directory");
     assert_eq!(config.session.screenshot_dir(), PathBuf::from("/var/shots"));
-    fs::write(&file, "[session]\nscreenshots = \" \"\n").unwrap();
-    let refused = config::load(&Paths::with_config(file)).expect_err("a blank screenshots directory loaded");
-    assert!(refused.contains("session.screenshots"), "{refused}");
-    // The calendar's weeks: From Sunday unless the config says Monday.
+}
+
+// The calendar's weeks run from Sunday unless the config says Monday, in
+// whatever case.
+#[test]
+fn the_calendars_weeks_start_on_the_configs_day() {
+    let dir = Dir::new("weeks");
     assert!(!config::Config::default().bar.monday_first());
-    let weeks = dir.0.join("weeks.toml");
-    fs::write(&weeks, "[bar]\nweek_starts = \"Monday\"\n").unwrap();
-    assert!(config::load(&Paths::with_config(weeks.clone())).expect("weeks from Monday").bar.monday_first());
-    fs::write(&weeks, "[bar]\nweek_starts = \"friday\"\n").unwrap();
-    assert!(config::load(&Paths::with_config(weeks)).expect_err("weeks from Friday loaded").contains("bar.week_starts"));
-    let blank_opener = dir.0.join("opener.toml");
-    fs::write(&blank_opener, "[gnosis]\nopener = \"\"\n").unwrap();
-    let refused = config::load(&Paths::with_config(blank_opener)).expect_err("a blank opener loaded");
-    assert!(refused.contains("gnosis.opener"), "{refused}");
+    dir.write("user.toml", "[bar]\nweek_starts = \"Monday\"\n");
+    assert!(config::load(&dir.paths()).expect("weeks from Monday").bar.monday_first());
 }
 
 // A [[display]] entry is the output's whose name holds its `match`, whatever
@@ -291,4 +301,75 @@ fn the_pointers_settings_are_the_configs() {
         assert!(refused.contains("input.pointer.accel_speed"), "{refused}");
     }
     assert_eq!(load("[input.pointer]\naccel_speed = 1.0\n").map(|p| p.accel_speed), Ok(Some(1.0)));
+}
+
+// The user's config is ~/.config/demiurge/settings.toml, its directory made,
+// and the system's is demiurge/settings.toml under each directory of
+// $XDG_CONFIG_DIRS that is a whole path.
+#[test]
+fn the_config_is_settings_toml_under_the_home_and_the_systems_directories() {
+    let home = Dir::new("named");
+    let paths = Paths::in_home(&home.0, std::ffi::OsStr::new("/etc/xdg:relative:/usr/share"));
+    assert_eq!(paths.config_file, home.0.join(".config/demiurge/settings.toml"));
+    assert_eq!(
+        paths.system_files,
+        [PathBuf::from("/etc/xdg/demiurge/settings.toml"), PathBuf::from("/usr/share/demiurge/settings.toml")]
+    );
+    assert!(home.0.join(".config/demiurge").is_dir(), "the config's directory was not made");
+}
+
+// v0.10.0 named the user's config config.toml. It is read under that name
+// while no settings.toml lies beside it, by whatever asks, and renamed only
+// when asked to be, as the compositor asks at its start.
+#[test]
+fn v0_10_0s_config_is_read_where_it_lies_and_carried_when_asked() {
+    let home = Dir::new("carried");
+    let dir = home.0.join(".config/demiurge");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.toml"), "[general]\ntags = [\"old\"]\n").unwrap();
+    let dirs = std::ffi::OsStr::new("/nonexistent");
+
+    let mut paths = Paths::in_home(&home.0, dirs);
+    assert_eq!(paths.config_file, dir.join("config.toml"));
+    assert_eq!(config::load(&paths).expect("the old name loads").general.tags, ["old"]);
+    assert!(dir.join("config.toml").exists() && !dir.join("settings.toml").exists(), "reading it moved it");
+
+    assert_eq!(paths.carry(), Ok(true));
+    assert_eq!(paths.config_file, dir.join("settings.toml"));
+    assert!(!dir.join("config.toml").exists(), "the old name stayed");
+    assert_eq!(config::load(&paths).expect("the new name loads").general.tags, ["old"]);
+
+    // Carried once: The paths made again name the new file, and there is
+    // nothing more to carry.
+    let mut again = Paths::in_home(&home.0, dirs);
+    assert_eq!(again.config_file, dir.join("settings.toml"));
+    assert_eq!(again.carry(), Ok(false));
+}
+
+// A settings.toml in place is the config, whatever config.toml lies beside
+// it, and that one is left alone.
+#[test]
+fn a_settings_toml_in_place_is_read_over_an_old_config_beside_it() {
+    let home = Dir::new("both");
+    let dir = home.0.join(".config/demiurge");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.toml"), "[general]\ntags = [\"old\"]\n").unwrap();
+    fs::write(dir.join("settings.toml"), "[general]\ntags = [\"new\"]\n").unwrap();
+
+    let mut paths = Paths::in_home(&home.0, std::ffi::OsStr::new("/nonexistent"));
+    assert_eq!(paths.config_file, dir.join("settings.toml"));
+    assert_eq!(paths.carry(), Ok(false));
+    assert_eq!(config::load(&paths).expect("settings.toml loads").general.tags, ["new"]);
+    assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), "[general]\ntags = [\"old\"]\n");
+}
+
+// A config `-c` names is never renamed, whatever its name.
+#[test]
+fn a_named_config_is_not_carried() {
+    let home = Dir::new("named-config");
+    let file = home.0.join("config.toml");
+    fs::write(&file, "[general]\n").unwrap();
+    let mut paths = Paths::with_config(file.clone());
+    assert_eq!(paths.carry(), Ok(false));
+    assert!(file.exists());
 }

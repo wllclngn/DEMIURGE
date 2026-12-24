@@ -1,0 +1,85 @@
+# DEMIURGE's VM, where every test of it runs: Arch with what a session needs
+# and a virtio-gpu of two heads, booted by PRISM. `prism vm --help` explains
+# every key, and `prism vm shell tests/qemu/guest.toml` opens a session in a
+# fresh one.
+name = "demiurge"
+
+[image]
+disk = "20G"
+packages = [
+    "python", "pango", "cairo", "libxkbcommon", "ttf-dejavu",
+    # GNOSIS draws the icon theme's SVGs through it.
+    "librsvg",
+    # logind refuses a non-root sleep inhibitor without polkit, as on any
+    # desktop that has it; the cloud image ships without.
+    "polkit",
+    # demiurge: GBM and EGL on virtio-gpu, the keyboard and mouse, a seat it
+    # can take from an ssh session, and XWayland for its X11 clients.
+    "mesa", "libinput", "seatd", "xorg-xwayland",
+    # quark's research runtime, run in demiurge: Its PipeWire audio and, when
+    # built with Khronos's registry, its Vulkan loader.
+    "libpipewire", "vulkan-icd-loader",
+    # The clipboard from each side of XWayland's bridge.
+    "xclip", "wl-clipboard",
+    # The greeter: greetd starts gordian_knot --login inside cage, which
+    # starts the session.
+    "greetd", "cage",
+    # The cargo targets: GNOSIS's collation suite is Perl, its drive tests
+    # start a bus of their own, demiurge's protocol tests nest its test window
+    # in a headless X server through winit's X11 backend, which loads the X
+    # libraries named, and the bar, the menus and GNOSIS's window are measured
+    # in the default config's font, Noto Sans.
+    "perl", "dbus", "xorg-server-xvfb", "libxcursor", "libxi", "libxkbcommon-x11", "noto-fonts",
+    # The PKGBUILD's package is held to it.
+    "namcap",
+    # A window of GTK's own, tests/qemu/gtk_window.py: What it draws around
+    # itself is GTK's answer to who decorates it.
+    "gtk3", "python-gobject",
+]
+steps = [
+    # The account the lock and the greeter are tested as, TEST_USER and
+    # TEST_PASSWORD in tests/qemu/guest.py, and GORDIAN KNOT's PAM service.
+    "sudo useradd -m gk && echo gk:knot-test-pw | sudo chpasswd",
+    "echo 'auth include system-auth' | sudo tee /etc/pam.d/gordian_knot >/dev/null",
+    # seatd, whose seat demiurge takes from an ssh session. Its unit sets
+    # ProtectSystem=strict and names no writable path, and where that makes
+    # /run read-only it cannot bind /run/seatd.sock.
+    "sudo mkdir -p /etc/systemd/system/seatd.service.d && printf '[Service]\\nReadWritePaths=/run\\n' | sudo tee /etc/systemd/system/seatd.service.d/run.conf >/dev/null",
+    "sudo systemctl enable seatd && sudo usermod -aG seat arch",
+    # quark's runtime takes its Windows sync objects from ntsync.
+    "echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf >/dev/null",
+    # What tests/qemu/gk_suite.py looks for before it takes a VT.
+    "echo {digest} | sudo tee /etc/demiurge-guest >/dev/null",
+]
+rebooted = [
+    "test -c /dev/ntsync",
+    # seatd up with its socket bound: Without it demiurge starts on no screen.
+    "timeout 20 sh -c 'until test -S /run/seatd.sock; do sleep 0.2; done'",
+]
+
+[machine]
+memory = "4G"
+cpus = 4
+qemu = [
+    # The PS/2 mouse is a relative one, for QMP's relative motion: With the
+    # VMware port, QEMU's VMMouse, the guest drives it as absolute.
+    "-machine", "vmport=off",
+    # Two heads, the second unplugged until a VNC server plugs it in, under
+    # the name a screendump asks for them by.
+    "-device", "virtio-gpu-pci,max_outputs=2,id=gpu",
+    # An absolute tablet beside the mouse, so QMP places the pointer exactly.
+    "-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0",
+    # What tests/qemu/guest.py drives from the host: QMP, and a VNC server a
+    # head.
+    "-qmp", "unix:{run}/qmp.sock,server=on,wait=off",
+    "-vnc", "unix:{run}/vnc.sock",
+    "-vnc", "unix:{run}/vnc1.sock,id=head1,display=gpu,head=1",
+]
+
+[run]
+# Inside the limit of every step of tests/suite.toml: A guest a step's limit
+# ends brings nothing back.
+bound = 1200
+# The tree at the path it has on the host: Tests read it by the paths cargo
+# compiled into them.
+push = ["../.."]

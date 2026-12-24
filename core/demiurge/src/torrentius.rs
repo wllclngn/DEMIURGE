@@ -20,6 +20,9 @@ pub struct PanelColors {
     pub border: (f64, f64, f64),
 }
 
+// Between a row's label and the longest value it has room for.
+const GAP: f64 = 8.0;
+
 // Two-column row. label on the left, value right-aligned.
 pub struct PanelRow<'a> {
     pub label: &'a str,
@@ -27,8 +30,9 @@ pub struct PanelRow<'a> {
 }
 
 // Render a montauk-style framed panel: thin border, titled top-break label
-// in the accent color, left-aligned labels + right-aligned values. Font is
-// whatever the caller set on `layout` via set_font_description beforehand.
+// in the accent color, left-aligned labels + right-aligned values, one too
+// long for the room beside its label cut short. Font is whatever the caller
+// set on `layout` via set_font_description beforehand.
 // (x, y) is the top-left of the panel; (w, h) its size in pixels.
 pub fn draw_panel(
     cr: &cairo::Context,
@@ -68,17 +72,22 @@ pub fn draw_panel(
     let pad_top = 12.0;
 
     cr.set_source_rgb(colors.fg.0, colors.fg.1, colors.fg.2);
+    layout.set_ellipsize(pango::EllipsizeMode::End);
     for (i, row) in rows.iter().enumerate() {
         let ry = y + pad_top + (i as f64) * row_pitch;
 
         layout.set_text(row.label);
+        let (lw, _) = layout.pixel_size();
         cr.move_to(x + pad_x, ry);
         pangocairo::functions::show_layout(cr, layout);
 
+        let room = (w - 2.0 * pad_x - lw as f64 - GAP).max(1.0);
+        layout.set_width((room * pango::SCALE as f64) as i32);
         layout.set_text(row.value);
         let (vw, _) = layout.pixel_size();
         cr.move_to(x + w - pad_x - (vw as f64), ry);
         pangocairo::functions::show_layout(cr, layout);
+        layout.set_width(-1);
     }
 }
 
@@ -140,13 +149,11 @@ pub fn surface_to_png(surface: &cairo::ImageSurface, path: &std::path::Path) -> 
 // Parse "#RRGGBB" (leading '#' optional) into normalized (r, g, b) floats
 // suitable for cairo's set_source_rgb. Invalid input yields black.
 pub fn parse_hex(color: &str) -> (f64, f64, f64) {
-    let s = color.trim_start_matches('#');
-    if s.len() < 6 {
+    let digits = color.trim_start_matches('#').get(..6);
+    let Some(digits) = digits.filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit())) else {
         return (0.0, 0.0, 0.0);
-    }
-    let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0) as f64 / 255.0;
-    let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0) as f64 / 255.0;
-    let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0) as f64 / 255.0;
-    (r, g, b)
+    };
+    let part = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).unwrap_or(0) as f64 / 255.0;
+    (part(0), part(2), part(4))
 }
 

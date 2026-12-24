@@ -1,0 +1,86 @@
+# DEMIURGE's suite, which `prism suite run` runs from this folder. `prism suite --help` has every word of the file.
+#
+# Every test runs in a QEMU guest and none on the host, which only builds. A stage is a script of tests/qemu: It builds,
+# boots a guest of its own from tests/qemu/guest.toml and runs its tests beside it. By hand it takes -k NAME, the cargo
+# stage cargo's -p and --test as well. The guest is ended after 20 minutes, inside every limit here.
+project = "demiurge"
+
+[[step]]
+name = "image"
+run = ["prism", "vm", "build", "tests/qemu/guest.toml"]
+limit = "30m"
+needs = { programs = ["prism"] }
+box = "hold"
+
+[[step]]
+name = "cargo"
+run = ["python3", "tests/qemu/cargo_suite.py"]
+limit = "40m"
+after = ["image"]
+needs = { programs = ["cargo", "cmake"], guests = ["tests/qemu/guest.toml"] }
+skip = [77]
+box = "hold"
+
+[[step]]
+name = "gk"
+run = ["python3", "tests/qemu/gk_test.py"]
+limit = "30m"
+after = ["image"]
+needs = { programs = ["cargo"], guests = ["tests/qemu/guest.toml"] }
+skip = [77]
+box = "hold"
+
+[[step]]
+name = "demiurge"
+run = ["python3", "tests/qemu/demiurge_suite.py"]
+limit = "40m"
+after = ["image"]
+needs = { programs = ["cargo", "cmake"], guests = ["tests/qemu/guest.toml"] }
+skip = [77]
+box = "hold"
+
+# quark's runtime as its own tree stands, so an edit there fails this step and no other.
+[[step]]
+name = "quark"
+run = ["python3", "tests/qemu/quark_test.py"]
+limit = "40m"
+after = ["image"]
+needs = { programs = ["cargo", "x86_64-w64-mingw32-gcc"], paths = ["{beside}/quark/Cargo.toml"], guests = ["tests/qemu/guest.toml"] }
+skip = [77]
+box = "hold"
+
+[[step]]
+name = "install"
+run = ["python3", "tests/qemu/install_test.py"]
+limit = "40m"
+after = ["image"]
+needs = { programs = ["cargo", "cmake"], guests = ["tests/qemu/guest.toml"] }
+skip = [77]
+box = "hold"
+
+[[step]]
+name = "package"
+run = ["python3", "tests/qemu/package_test.py"]
+limit = "40m"
+after = ["image"]
+needs = { programs = ["makepkg", "cargo", "cmake"], hosts = ["github.com"], guests = ["tests/qemu/guest.toml"] }
+skip = [77]
+box = "hold"
+
+[[step]]
+name = "card"
+run = ["python3", "tests/qemu/card_suite.py"]
+limit = "1h"
+needs = { programs = ["cargo", "cmake"] }
+skip = [77]
+box = "wait"
+held = "it takes the 2060 for its guest, which ends the session on archd's screen, and sudo asks for a password first"
+
+[[step]]
+name = "card-rehearsed"
+run = ["python3", "tests/qemu/card_suite.py", "--without-card"]
+limit = "1h"
+needs = { programs = ["cargo", "cmake"] }
+skip = [77]
+box = "hold"
+held = "the card's guest with a virtio-gpu in its place: Its image has nvidia's driver, and the first run builds it"

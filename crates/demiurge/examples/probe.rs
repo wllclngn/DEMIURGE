@@ -64,6 +64,10 @@
 //                            surface on the first output with the color
 //                            ("lock configured W H"), and unlock on Enter
 //                            ("unlocked")
+//   probe icon RRGGBB     the color window under a 32x32 magenta icon of
+//                            its own, set through xdg-toplevel-icon
+//   probe titled RRGGBB   the color window asking xdg-decoration for the
+//                            compositor's title bar
 //   probe attention RRGGBB
 //                            the color window, which asks for the focus the
 //                            first time it loses the keyboard, with a token
@@ -198,7 +202,9 @@ struct Probe {
     tranches: Vec<(bool, Vec<u16>)>,
     scanout: Option<Vec<u64>>,
     feedback_changed: bool,
-    // Presentation: A frame answered, and the two ways seen so far.
+    // Presentation: A frame answered, one of them shown and not discarded,
+    // and the two ways seen so far.
+    answered: bool,
     presented: bool,
     zero_copy: bool,
     composited: bool,
@@ -363,8 +369,9 @@ impl Dispatch<WpPresentationFeedback, ()> for Probe {
                 probe.zero_copy |= zero_copy;
                 probe.composited |= !zero_copy;
                 probe.presented = true;
+                probe.answered = true;
             }
-            wp_presentation_feedback::Event::Discarded => probe.presented = true,
+            wp_presentation_feedback::Event::Discarded => probe.answered = true,
             _ => {}
         }
     }
@@ -634,30 +641,50 @@ fn usage() -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let rgb = |hex: &String| u32::from_str_radix(hex, 16).unwrap_or_else(|_| usage());
-    let node = || args.get(2).map(PathBuf::from).unwrap_or_else(first_render_node);
-    match (args.first().map(String::as_str), args.get(1)) {
-        (Some("color"), Some(hex)) => show(rgb(hex), None, false, false, false, None, false, false, false, false, None),
-        (Some("attention"), Some(hex)) => show(rgb(hex), None, false, false, false, None, false, false, false, true, None),
-        (Some("menu"), Some(hex)) => show(rgb(hex), None, true, false, false, None, false, false, false, false, None),
-        (Some("look"), Some(hex)) => show(rgb(hex), None, false, false, false, Some(Look::Lock), false, false, false, false, None),
-        (Some("confine"), Some(hex)) => show(rgb(hex), None, false, false, false, Some(Look::Confine), false, false, false, false, None),
-        (Some("viewport"), Some(hex)) => show(rgb(hex), None, false, false, false, None, true, false, false, false, None),
-        (Some("icon"), Some(hex)) => show(rgb(hex), None, false, false, false, None, false, true, false, false, None),
-        (Some("titled"), Some(hex)) => show(rgb(hex), None, false, false, false, None, false, false, true, false, None),
-        (Some("titled-menu"), Some(hex)) => show(rgb(hex), None, true, false, false, None, false, false, true, false, None),
-        (Some("select"), Some(text)) => {
-            show(0x80_8080, None, false, false, false, None, false, false, false, false, Some(Some(text.clone())))
-        }
-        (Some("selected"), Some(hex)) => show(rgb(hex), None, false, false, false, None, false, false, false, false, Some(None)),
-        (Some("lock"), Some(hex)) => lock(rgb(hex)),
-        (Some("ime"), None) => ime(),
-        (Some("dmabuf"), Some(hex)) => show(rgb(hex), Some(node()), false, false, false, None, false, false, false, false, None),
-        (Some("scanout"), Some(hex)) => show(rgb(hex), Some(node()), false, true, false, None, false, false, false, false, None),
-        (Some("hdr"), Some(hex)) => show(rgb(hex), Some(node()), false, true, true, None, false, false, false, false, None),
-        (Some("sync"), Some(hex)) => sync(rgb(hex), node()),
+    let (mode, of) = match &args[..] {
+        [mode] if mode == "ime" => return ime(),
+        [mode, of, ..] => (mode.as_str(), of),
         _ => usage(),
-    }
+    };
+    let rgb = || u32::from_str_radix(of, 16).unwrap_or_else(|_| usage());
+    let node = || args.get(2).map(PathBuf::from).unwrap_or_else(first_render_node);
+    let window = match mode {
+        "lock" => return lock(rgb()),
+        "sync" => return sync(rgb(), node()),
+        "select" => return show(0x80_8080, Window { primary: Some(Some(of.clone())), ..Window::default() }),
+        "color" => Window::default(),
+        "selected" => Window { primary: Some(None), ..Window::default() },
+        "attention" => Window { attention: true, ..Window::default() },
+        "menu" => Window { menu: true, ..Window::default() },
+        "look" => Window { look: Some(Look::Lock), ..Window::default() },
+        "confine" => Window { look: Some(Look::Confine), ..Window::default() },
+        "viewport" => Window { viewport: true, ..Window::default() },
+        "icon" => Window { icon: true, ..Window::default() },
+        "titled" => Window { titled: true, ..Window::default() },
+        "titled-menu" => Window { titled: true, menu: true, ..Window::default() },
+        "dmabuf" => Window { node: Some(node()), ..Window::default() },
+        "scanout" => Window { node: Some(node()), scanout: true, ..Window::default() },
+        "hdr" => Window { node: Some(node()), scanout: true, hdr: true, ..Window::default() },
+        _ => usage(),
+    };
+    show(rgb(), window);
+}
+
+// What sets a mode's window apart from the plain one of the color.
+#[derive(Default)]
+struct Window {
+    // Where its buffers are GBM's, the node they are allocated on.
+    node: Option<PathBuf>,
+    scanout: bool,
+    hdr: bool,
+    menu: bool,
+    look: Option<Look>,
+    viewport: bool,
+    icon: bool,
+    titled: bool,
+    attention: bool,
+    // The PRIMARY selection: The text the window selects, or none to read it.
+    primary: Option<Option<String>>,
 }
 
 // The open menu's objects, kept until it is dismissed.
@@ -668,21 +695,8 @@ struct OpenMenu {
     drawn: Option<(WlBuffer, WlShmPool)>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show(
-    rgb: u32,
-    node: Option<PathBuf>,
-    menu: bool,
-    scanout: bool,
-    hdr: bool,
-    look: Option<Look>,
-    viewport: bool,
-    icon: bool,
-    titled: bool,
-    attention: bool,
-    // The PRIMARY selection: The text the window selects, or none to read it.
-    primary: Option<Option<String>>,
-) {
+fn show(rgb: u32, window: Window) {
+    let Window { node, scanout, hdr, menu, look, viewport, icon, titled, attention, primary } = window;
     let conn = Connection::connect_to_env().expect("connect to $WAYLAND_DISPLAY");
     let (globals, mut queue) = registry_queue_init::<Probe>(&conn).expect("registry");
     let qh = queue.handle();
@@ -813,7 +827,7 @@ fn show(
         // allocate one; with presentation, the same buffer again each time
         // the last frame is answered, so every frame says how it was shown.
         let realloc = probe.size != drawn || std::mem::take(&mut probe.feedback_changed);
-        let again = std::mem::take(&mut probe.presented);
+        let again = std::mem::take(&mut probe.answered);
         if !realloc && !again {
             continue;
         }

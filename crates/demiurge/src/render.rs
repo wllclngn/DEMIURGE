@@ -89,6 +89,8 @@ pub struct OutputFrame {
     feedback: Option<OutputPresentationFeedback>,
     // The frame on its way shows the lock and nothing else.
     locked: bool,
+    // No frame can be shown: The monitor is off, or its VT another's.
+    dark: bool,
     // This output's supersampling pass (dsr.rs).
     dsr: Dsr,
 }
@@ -102,7 +104,17 @@ enum Redraw {
 
 impl OutputFrame {
     pub fn new(output: Output, global: GlobalId) -> Self {
-        Self { output, global, scanout: None, redraw: Redraw::Idle, feedback: None, locked: false, lock_shown: false, dsr: Dsr::default() }
+        Self {
+            output,
+            global,
+            scanout: None,
+            lock_shown: false,
+            redraw: Redraw::Idle,
+            feedback: None,
+            locked: false,
+            dark: false,
+            dsr: Dsr::default(),
+        }
     }
 }
 
@@ -156,6 +168,7 @@ impl Wm {
         let mut confirm = false;
         let latched = matches!(shown, Ok(Shown::Queued(_) | Shown::Empty(_)));
         let changed = matches!(shown, Ok(Shown::Queued(_)));
+        frame.dark = matches!(shown, Ok(Shown::Inactive));
         match shown {
             Ok(Shown::Queued(states)) => {
                 rt.backend.set_hdr(output, self.hdr_wanted(output, &states));
@@ -256,6 +269,25 @@ impl Wm {
         }
     }
 
+    /// What waits on a frame, seen to each second, for where none is drawn.
+    /// A client out of view on a still screen is called back. With every
+    /// monitor dark, or none there, an update held is let through too, and
+    /// the lock is there without a frame to show it: No window is seen.
+    pub(crate) fn go_on_without_frames(&mut self) {
+        let roots = self.surface_roots();
+        let Some(rt) = self.runtime.as_ref() else {
+            return;
+        };
+        let (time, dark) = (rt.clock.now(), rt.frames.iter().all(|f| f.dark));
+        for root in &roots {
+            send_frames_surface_tree(root, &self.output, time, Some(HIDDEN_FRAME_INTERVAL), |_, _| None);
+        }
+        if dark {
+            self.release_pacing(&roots, true, Some(time + HIDDEN_FRAME_INTERVAL));
+            self.confirm_lock();
+        }
+    }
+
     // Whether any surface holds a content update behind a commit timer.
     fn timed_updates_held(&self, roots: &[WlSurface]) -> bool {
         let mut held = false;
@@ -305,13 +337,14 @@ impl Wm {
     }
 
     // ext-session-lock: `locked` goes out only once a frame showing
-    // nothing but the lock is on screen.
+    // nothing but the lock is on screen, or with no monitor lit to show one.
     fn confirm_lock(&mut self) {
         if let Some(pending) = self.pending_lock.take() {
             self.lock_active = true;
             pending.lock();
             tracing::info!("session lock confirmed");
             self.sleep_if_pending();
+            self.let_sleep();
         }
     }
 
@@ -551,6 +584,7 @@ fn elements(
     with_cursor: bool,
 ) -> Result<Vec<DemiurgeElement>, String> {
     let mut out = Vec::new();
+    dsr.begin();
     // Blanked for idleness: Black, with nothing on it.
     if wm.blanked {
         return Ok(out);

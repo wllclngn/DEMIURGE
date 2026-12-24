@@ -155,13 +155,26 @@ fn shipped() -> Config {
     config
 }
 
-// How many of the pixels of `rect` are white.
-fn whites(drawn: &(Vec<u8>, usize), rect: Rect) -> usize {
+// How many of the pixels of `rect` are Tux's black, his white and his
+// yellow: Blacker than the bar's `#121212`, near white, and a yellow no
+// grey and no accent comes to. A pixel is blue, green, red.
+fn tux_colors(drawn: &(Vec<u8>, usize), rect: Rect) -> (usize, usize, usize) {
     let (data, stride) = drawn;
-    (rect.y..rect.y + rect.h)
-        .flat_map(|y| (rect.x..rect.x + rect.w).map(move |x| (x, y)))
-        .filter(|&(x, y)| data[y as usize * stride + x as usize * 4..][..3] == [0xff, 0xff, 0xff])
-        .count()
+    let (mut black, mut white, mut yellow) = (0, 0, 0);
+    for (x, y) in (rect.y..rect.y + rect.h).flat_map(|y| (rect.x..rect.x + rect.w).map(move |x| (x, y))) {
+        let [b, g, r]: [u8; 3] = data[y as usize * stride + x as usize * 4..][..3].try_into().unwrap();
+        black += usize::from(r < 0x10 && g < 0x10 && b < 0x10);
+        white += usize::from(r >= 0xe0 && g >= 0xe0 && b >= 0xe0);
+        yellow += usize::from(r >= 0xc0 && g >= 0x80 && b < 0x60);
+    }
+    (black, white, yellow)
+}
+
+// Whether `rect` holds Tux: Enough of each of his colors for a penguin some
+// twenty pixels tall.
+fn holds_tux(drawn: &(Vec<u8>, usize), rect: Rect) -> bool {
+    let (black, white, yellow) = tux_colors(drawn, rect);
+    black > 5 && white > 20 && yellow > 20
 }
 
 fn kept(panel: &Panel, name: &str) {
@@ -172,8 +185,9 @@ fn kept(panel: &Panel, name: &str) {
     common::keep(&surface, name);
 }
 
-// A bar led by Tux has him before its tags, in white, his cell and the
-// tags' the same wide where each holds no more than a letter.
+// A bar led by Tux has him before its tags, in his black, white and yellow
+// with a line around him that stands his black off the bar, his cell and
+// the tags' the same wide where each holds no more than a letter.
 #[test]
 fn tux_leads_the_bar_that_asks_for_him() {
     let config = shipped();
@@ -194,9 +208,15 @@ fn tux_leads_the_bar_that_asks_for_him() {
     kept(&panel, "bar-tux.png");
     let cell = Rect { x: tux, y: 0, w: end - tux, h: 40 };
     let drawn = pixels(&panel);
-    assert!(whites(&drawn, cell) > 30, "Tux is not drawn in white in his cell: {} white pixels", whites(&drawn, cell));
-    // His letter-sized pads are the bar's own color.
+    assert!(holds_tux(&drawn, cell), "Tux is not drawn in his black, white and yellow in his cell: {:?} pixels of each", tux_colors(&drawn, cell));
     let bg = &drawn.0[..3];
+    // Down the cell's middle, the line over his head comes before his
+    // black: The first pixel that is not the bar's is lighter than the bar.
+    let middle: Vec<&[u8]> = (0..40).map(|y| &drawn.0[y * drawn.1 + ((tux + end) / 2) as usize * 4..][..3]).collect();
+    let first = middle.iter().position(|pixel| *pixel != bg).expect("Tux in the middle of his cell");
+    assert!(middle[first].iter().zip(bg).all(|(line, bar)| line > bar), "no line stands Tux's black off the bar: {:?} over his head", middle[first]);
+    assert!(middle[first..].iter().any(|pixel| pixel.iter().all(|&c| c < 0x10)), "Tux's head is not black under the line");
+    // His letter-sized pads are the bar's own color.
     for x in [tux, end - 1] {
         assert!((0..40).all(|y| &drawn.0[y * drawn.1 + x as usize * 4..][..3] == bg), "Tux fills his cell to its edge at {x}");
     }
@@ -223,7 +243,8 @@ fn tuxs_cell_is_lit_while_his_menu_is_open() {
     assert!(!changed_outside(&closed, &open, cell), "lighting Tux's cell drew outside it");
     let at = 20 * open.1 + (tux as usize + 3) * 4;
     assert!(open.0[at] > closed.0[at], "Tux's cell is not lit");
-    assert_eq!(whites(&open, cell), whites(&closed, cell), "Tux changed with his cell lit");
+    assert!(holds_tux(&open, cell), "Tux is not in his lit cell: {:?}", tux_colors(&open, cell));
+    assert_eq!(tux_colors(&open, cell), tux_colors(&closed, cell), "Tux changed with his cell lit");
 
     let painted = painter.paint(&mut panel, &view(&[true], None, None));
     assert_eq!(rects(painted, &panel), vec![panel.rect(Region::Tags)]);
@@ -301,13 +322,13 @@ fn the_bars_logo_is_the_configs() {
     own.paint(&mut panel, &view(&[true], None, None));
     let drawn = pixels(&panel);
     assert_eq!(at(&drawn, (start + end) / 2, 20), [0xff, 0x00, 0xff], "the logo named is not drawn in its own colors");
-    assert_eq!(whites(&drawn, Rect { x: start, y: 0, w: end - start, h: 40 }), 0, "Tux is drawn beside the logo named");
+    assert_eq!(tux_colors(&drawn, Rect { x: start, y: 0, w: end - start, h: 40 }), (0, 0, 0), "Tux is drawn beside the logo named");
 
     config.bar.logo = dir.join("missing.png").to_str().unwrap().into();
     let fallback = Painter::new(&config).unwrap();
     let (start, end) = fallback.cells().logo.expect("a cell for Tux");
     let mut panel = fallback.panel(1920).unwrap();
     fallback.paint(&mut panel, &view(&[true], None, None));
-    assert!(whites(&pixels(&panel), Rect { x: start, y: 0, w: end - start, h: 40 }) > 30, "Tux does not lead where the logo named cannot be read");
+    assert!(holds_tux(&pixels(&panel), Rect { x: start, y: 0, w: end - start, h: 40 }), "Tux does not lead where the logo named cannot be read");
     let _ = std::fs::remove_dir_all(dir);
 }

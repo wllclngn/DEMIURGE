@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use demiurge_core::config::Config;
-use demiurge_core::menu;
 use gnosis::back::{Back, Reading, Request, Setup};
 use gnosis::drives::Drives;
 use gnosis::listing::Order;
@@ -18,7 +17,7 @@ mod common;
 use common::udisks::{Bus, Calls, ROOT, fake_udisks, private_bus};
 #[path = "common/snapshots.rs"]
 mod snapshots;
-use snapshots::{drawn, names, read, until};
+use snapshots::{drawn, menu_rows, names, read, until};
 #[path = "common/theme.rs"]
 mod theme;
 use theme::{DRIVE, near, over};
@@ -218,6 +217,11 @@ fn the_drives_are_drawn_under_the_places_and_pressed() {
     assert_eq!((bare.middle(Part::Drive(0), &shown), bare.middle(Part::Eject(1), &shown)), (None, None));
 }
 
+// The labels of the menu open, a line's empty.
+fn labels(view: &View) -> Vec<String> {
+    menu_rows(view).into_iter().map(|(label, _)| label).collect()
+}
+
 #[test]
 fn the_right_button_hangs_a_drives_menu() {
     let desk = Desk::new();
@@ -226,10 +230,6 @@ fn the_right_button_hangs_a_drives_menu() {
     view.took(&shown);
     view.set_can_paste(true);
     let now = Instant::now();
-    let labels = |view: &View| -> Vec<String> {
-        let rows = view.menu().expect("a menu open").rows();
-        rows.iter().map(|row| if let menu::Row::Item(item) = row { item.label.clone() } else { String::new() }).collect()
-    };
     let right = |view: &mut View, part: Part| {
         let (x, y) = view.middle(part, &shown).unwrap_or_else(|| panic!("no {part:?} to press"));
         view.context(x, y, &shown)
@@ -254,4 +254,74 @@ fn the_right_button_hangs_a_drives_menu() {
     right(&mut view, Part::Drive(1));
     key(&mut view, UP);
     assert_eq!(key(&mut view, RETURN), Act::Ask(Request::Eject(data())));
+}
+
+// The keys go along the drives under the places: Tab takes them to the
+// places' side, Down past the last place is on the stick, Return mounts it
+// to show it and Menu hangs a drive's menu, a mounted one's with its Eject.
+// The drive the keys are on is ringed, and where the drives are gone from
+// under them the keys are on the last place.
+#[test]
+fn the_keys_go_along_the_drives_under_the_places() {
+    let desk = Desk::new();
+    let shown = until(&desk.back, "the places told", |snapshot| !snapshot.places.is_empty());
+    let mut view = View::new(&Config::default()).expect("the view");
+    view.took(&shown);
+    let now = Instant::now();
+    let key = |view: &mut View, sym: u32| view.key(sym, "", PLAIN, now, &shown);
+    const UP: u32 = 0xff52;
+    const DOWN: u32 = 0xff54;
+    const RETURN: u32 = 0xff0d;
+    const TAB: u32 = 0xff09;
+    const ESCAPE: u32 = 0xff1b;
+    const MENU: u32 = 0xff67;
+    // A point of the line that rings the stick: Its top, where its name
+    // begins.
+    let (x, mid) = view.middle(Part::Drive(0), &shown).expect("the stick");
+    let edge = (x, mid - view.row_height() / 2.0 + 1.0);
+    let bare = drawn(&view, &shown, "gnosis-drives-keys-list.png")(edge.0, edge.1);
+
+    // Tab, and Down past the places: The stick, not mounted, which Return
+    // mounts to show.
+    assert_eq!(key(&mut view, TAB), Act::Dirty);
+    for _ in 0..shown.places.len() {
+        assert_eq!(key(&mut view, DOWN), Act::Dirty);
+    }
+    let ring = drawn(&view, &shown, "gnosis-drives-keys.png")(edge.0, edge.1);
+    assert!(ring != bare && ring.0 > ring.2.saturating_add(40), "the drive the keys are on is not ringed in the accent: {ring:?} where it was {bare:?}");
+    assert_eq!(key(&mut view, RETURN), Act::Ask(Request::Drive(stick())));
+    assert_eq!(key(&mut view, MENU), Act::Menu);
+    assert_eq!(labels(&view), ["Open"]);
+    assert_eq!(key(&mut view, RETURN), Act::Ask(Request::Drive(stick())));
+
+    // The data is the last: Mounted, it is gone to with no mount asked
+    // for, and its menu ejects it.
+    assert_eq!(key(&mut view, DOWN), Act::Dirty);
+    assert_eq!(key(&mut view, DOWN), Act::None);
+    assert_eq!(key(&mut view, RETURN), Act::Ask(Request::Drive(data())));
+    assert_eq!(key(&mut view, MENU), Act::Menu);
+    assert_eq!(labels(&view), ["Open", "", "Paste", "", "Eject"]);
+    let (_, top, _, h) = view.hung().expect("the menu hung").from;
+    let (_, mid) = view.middle(Part::Drive(1), &shown).expect("the data");
+    assert_eq!(h, view.row_height().round() as i32);
+    assert!((f64::from(top) - (mid - view.row_height() / 2.0)).abs() <= 1.0, "hung from {top}, the drive's middle at {mid}");
+    key(&mut view, UP);
+    assert_eq!(key(&mut view, RETURN), Act::Ask(Request::Eject(data())));
+    assert_eq!(key(&mut view, ESCAPE), Act::Dirty);
+    assert_eq!(key(&mut view, DOWN), Act::Ask(Request::Step { by: 1, extend: false }));
+
+    // A back that follows no drives tells none: The keys, on the data, are
+    // on the last place.
+    key(&mut view, TAB);
+    for _ in 0..shown.places.len() + 1 {
+        key(&mut view, DOWN);
+    }
+    assert_eq!(key(&mut view, RETURN), Act::Ask(Request::Drive(data())));
+    let setup = Setup { dir: desk.here(), order: Order::default(), hidden: false, details: true, opener: "true".into(), trash: None, drives: None, thumbnails: None };
+    let alone = Back::start(setup).expect("a back with no drives");
+    let fewer = until(&alone, "read, its places too", |snapshot| !snapshot.places.is_empty() && snapshot.reading == Reading::Done);
+    assert!(fewer.drives.is_empty() && fewer.places.len() == shown.places.len());
+    view.took(&fewer);
+    let last = fewer.places.last().expect("a place").dir.clone();
+    assert_eq!(view.key(RETURN, "", PLAIN, now, &fewer), Act::Ask(Request::Open(last)));
 }

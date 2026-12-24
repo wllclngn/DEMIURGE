@@ -1,16 +1,20 @@
 # Configuration
 
-DEMIURGE's programs read three files:
+DEMIURGE's programs read three files, all in `~/.config/demiurge/`:
 
 | File | Read by |
 |---|---|
-| `~/.config/demiurge/config.toml` | DEMIURGE, GORDIAN KNOT, MEDUSA and GNOSIS |
-| `~/.config/abraxas/config.toml` | ABRAXAS |
-| `~/.config/cherrypie/config.toml` | cherrypie |
+| `settings.toml` | DEMIURGE, GORDIAN KNOT, MEDUSA, GNOSIS and DEMIURGE Settings |
+| `abraxas.toml` | ABRAXAS |
+| `cherrypie.toml` | cherrypie |
+
+Through v0.10.0 they were `~/.config/demiurge/config.toml`, `~/.config/abraxas/config.toml` and `~/.config/cherrypie/config.toml`. No update moves one: Each program carries its own as it next starts. The compositor renames `config.toml` as a session starts, and until then every program reads it under its old name; cherrypie and ABRAXAS carry theirs as they start, and their old directories go once nothing is left in them.
+
+DEMIURGE Settings (`demiurge-settings`, or Settings… in the system menu) shows every key below under the name it has here and writes what is changed there into its file, whose comments, order and layout it keeps.
 
 ## DEMIURGE's config
 
-Without `~/.config/demiurge/config.toml`, the programs read `demiurge/config.toml` under each of `$XDG_CONFIG_DIRS` (`/etc/xdg` when unset), where the package puts its default, and with neither they use the defaults below. Every table is optional, and unknown keys are ignored. `demiurge --check-config` checks a config without starting anything; a config that fails to load stops the compositor with the error.
+Without `~/.config/demiurge/settings.toml`, the programs read `demiurge/settings.toml` under each of `$XDG_CONFIG_DIRS` (`/etc/xdg` when unset), where the package puts its default, and with neither they use the defaults below. Every table is optional, and unknown keys are ignored. `demiurge --check-config` checks a config without starting anything; a config that fails to load stops the compositor with the error.
 
 The installer copies `config.default.toml` into place when there is no config. It differs from the defaults below in a few values: A 40 px bar in Noto Sans 9 and the accent `#4A4881`.
 
@@ -26,7 +30,7 @@ A saved config applies at once, whether it is written in place or renamed over, 
 | `title_bars` | `bool` | `false` | Title bars on floating windows |
 | `alt_tab_preview` | `bool` | `true` | Show the windows being cycled while Alt+Tab or Super+Tab is held |
 
-With `title_bars = true`, DEMIURGE puts a 30 px bar with the title and macOS-style close, minimize and zoom lights on every floating window that asks for server-side decorations, and on XWayland's floating windows except those that ask for none (Chromium's, GTK's header bars). Dragging the bar moves the window, and fullscreen hides it. With `false`, no window gets one: A window that binds xdg-decoration is told the compositor draws its decorations, and nothing is drawn. A client that never binds it, as GTK with header bars, draws its own either way.
+With `title_bars = true`, DEMIURGE puts a 30 px bar with the title and macOS-style close, minimize and zoom lights on every floating window that asks for server-side decorations, over xdg-decoration or over KDE's server-decoration, through which a GTK window with no header bar asks, and on XWayland's floating windows except those that ask for none (Chromium's, GTK's header bars). Dragging the bar moves the window, and fullscreen hides it. With `false`, no window gets one: A window that binds either protocol is told the compositor draws its decorations, and nothing is drawn. A client that binds neither, or that draws its bar whatever it is told, as GTK with a header bar, draws its own either way. `toggle_title_bar` hides the focused window's bar alone, as `false` hides every window's, and brings it back.
 
 ### `[bar]`
 
@@ -52,7 +56,7 @@ With `title_bars = true`, DEMIURGE puts a 30 px bar with the title and macOS-sty
 | `gtk_theme` | `String` | `""` | The GTK theme applications are told to use |
 | `icon_theme` | `String` | `""` | The icon theme applications are told to use, and GNOSIS's icons and thumbnails; empty, GNOSIS draws neither |
 
-DEMIURGE hands `[appearance]`, `[cursor]` and `[font]` to X11 applications through XSETTINGS and, on the real screen, to GTK applications through GSettings.
+DEMIURGE hands `[appearance]`, `[cursor]` and `[font]` to X11 applications through XSETTINGS and, on the real screen, to GTK applications through GSettings. A theme or an icon theme taken out of the file while the session runs goes back to GTK's own, Adwaita, for X11 applications until the session starts again.
 
 ### `[cursor]` and `[font]`
 
@@ -76,6 +80,8 @@ DEMIURGE hands `[appearance]`, `[cursor]` and `[font]` to X11 applications throu
 
 A field left empty takes `XKB_DEFAULT_*` or xkbcommon's default. A keymap xkbcommon cannot build does not stop DEMIURGE: It starts with the default keymap, a saved config keeps the keymap it replaced, and the bar says so.
 
+A window repeats the keys that reach it, at this delay and rate. DEMIURGE repeats the ones it takes itself: A key held in the run prompt or on an arrow in a menu, and the binds that step (see `[[keybind]]`).
+
 ### `[input.pointer]`
 
 | Key | Type | Meaning |
@@ -96,7 +102,7 @@ A key left out keeps the device's own default. Each device takes the keys it has
 | `screensaver_seconds` | `0` | Idle seconds before the screen goes black |
 | `dpms_standby_seconds`, `dpms_suspend_seconds`, `dpms_off_seconds` | `0` | The monitors power off at the smallest of the three that is not `0` |
 
-`0` is never. Any input undoes the blank and the power-off. A window that inhibits idling, such as a playing video, holds all three off while it is shown.
+`0` is never. Any input undoes the blank and the power-off. A window that inhibits idling, such as a playing video, holds all three off while it is shown, and so does an idle inhibitor held with logind, as `systemd-inhibit --what=idle` takes one.
 
 ### `[[display]]`
 
@@ -144,12 +150,10 @@ Each value is a command line, as a keybind's `spawn` takes. A blank one is refus
 
 | Key | Default | Meaning |
 |---|---|---|
-| `locker` | `"gordian_knot"` | What the `lock` action, the idle lock and the system menu start; the only program allowed to lock the session |
+| `locker` | `"gordian_knot"` | What the `lock` action, the idle lock, the system menu and the machine's sleep start; the only program allowed to lock the session |
 | `sleep` | `"systemctl suspend"` | Run by `sleep` once the lock is on screen, or after five seconds without it |
 | `restart` | `"systemctl reboot"` | Run by `restart` |
 | `shut_down` | `"systemctl poweroff"` | Run by `shut_down` |
-| `terminal` | `""` | The terminal `settings` opens the config in; empty is `$TERMINAL`, else kitty |
-| `editor` | `""` | The editor `settings` runs; empty is `$VISUAL` or `$EDITOR`, else the first of nvim, vim, nano and vi |
 | `screenshots` | `"~/Pictures"` | Where the `screenshot` action writes, created if missing |
 
 ### `[[keybind]]`
@@ -164,28 +168,33 @@ args = "kitty"              # for the actions that take one
 
 Modifiers match exactly, ignoring Caps Lock and Num Lock. Key names are those `name_to_keysym` in `core/demiurge/src/keys.rs` knows; any other keysym can be written in hex (`0xff09` for Tab). A bind whose key or args do not parse is skipped with a warning.
 
+A modifier is bound alone by naming it as the `key`, with no `mods`: `key = "Super"` is either Super pressed and let go by itself. Such a bind acts as its key is let go, and not at all where a key or a button was held as it went down or where another key, a button or the wheel came between, so Super+R, Super+Tab and a Super drag stay what they are. The window is told of the modifier as of any other. The shipped config opens the system menu so.
+
+A bind acts as its key is pressed, and once however long the key is held. Six act again while it is held, after `[input.keyboard]`'s `repeat_delay` and at its `repeat_rate`, until the key or a modifier is let go or another key is pressed: `view_prev_tag`, `view_next_tag`, `volume_up`, `volume_down`, `brightness_up` and `brightness_down`. A step of the volume or the brightness waits for the command of the step before it, so a held key never runs two at once.
+
 | Action | `args` | Effect |
 |---|---|---|
 | `spawn` | a command | Run it, through `sh -c` when it holds shell syntax |
 | `close_window` | | Ask the focused window to close |
 | `quit` | | End the session |
-| `view_tag` | `"1"` to `"N"` | Show the tag on the focused monitor, swapping with a monitor that shows it; for the tag already in view, open its tag menu |
+| `view_tag` | `"1"` to `"N"` | Show the tag on the focused monitor, swapping with a monitor that shows it; nothing for the tag already in view |
 | `view_prev_tag`, `view_next_tag` | | The previous or next tag on the focused monitor |
 | `move_to_tag` | `"1"` to `"N"` | Move the focused window to the tag |
-| `mru_next`, `mru_prev` | | Cycle the active tag's windows, most recently used first |
+| `mru_next`, `mru_prev` | | Cycle the active tag's windows, most recently used first, minimized ones too; the one the cycle ends on comes back |
 | `mru_next_global`, `mru_prev_global` | | Cycle every tag's windows, switching tags as needed |
 | `toggle_layout` | | Step the active tag's layout: floating, tile, monocle |
 | `toggle_above` | | Float the focused window above the tiles, or tile it again |
 | `toggle_fullscreen` | | Fullscreen the focused window, or end it |
 | `zoom_in` | | Fill the work area below the bar with the focused window, as an application's maximize does; a drag ends it |
 | `zoom_out` | | Return the zoomed window to where it was |
-| `minimize` | | Hide the focused window until the tag menu restores it |
+| `minimize` | | Hide the focused window until Alt+Tab or the tag menu restores it |
+| `toggle_title_bar` | | Hide the focused window's title bar, DEMIURGE's or the one the window draws where it leaves that to the compositor, and bring it back |
 | `run_prompt` | | The bar's run prompt, completing from `$PATH` |
 | `screenshot` | | Save every output, cursor included, as `screenshot-YYYYmmdd-HHMMSS.png` in `[session] screenshots` |
 | `lock` | | Start `[session] locker` |
-| `system_menu` | | Open the system menu under the bar's logo |
+| `system_menu` | | Open the system menu under the bar's logo; bound to a modifier alone, close it again too |
 | `about` | | Show the version, the host and the kernel in the bar for six seconds |
-| `settings` | | Open the config in `[session]`'s editor and terminal, first copying the system's for a user with none |
+| `settings` | | Open DEMIURGE Settings on the config in use, or bring its window forward |
 | `force_quit` | | Kill the focused window's process (SIGKILL) |
 | `sleep` | | Lock, then run `[session] sleep` |
 | `restart`, `shut_down` | | Run `[session] restart` or `shut_down` |
@@ -230,7 +239,7 @@ Read by the lock and the greeter.
 | Key | Default | Meaning |
 |---|---|---|
 | `show_hidden` | `false` | List dotfiles from the start; Ctrl+H shows and hides them |
-| `opener` | `"xdg-open"` | The command that opens a file, its path appended; a blank one is refused |
+| `opener` | `"xdg-open"` | The command that opens a file, its path appended, but for an archive, which GNOSIS extracts; a blank one is refused |
 | `places` | `true` | Show the places down the window's left |
 | `columns` | `["date", "type", "size"]` | The list's columns beside Name, in order. Without `date` and `size`, GNOSIS reads no sizes or dates off the disk. An unknown or repeated column is refused |
 
@@ -238,11 +247,10 @@ GNOSIS rereads the config each time it is saved.
 
 ## ABRAXAS's config
 
-ABRAXAS keeps its files in `~/.config/abraxas/`:
+ABRAXAS reads its location from `~/.config/demiurge/abraxas.toml`, and keeps what its daemon writes in `~/.local/state/abraxas/`, the one directory the daemon's sandbox lets it write:
 
 | File | Holds |
 |---|---|
-| `config.toml` | The location |
 | `override.json` | The current override, managed by the daemon |
 | `daemon.pid` | The daemon's PID, so the CLI can find it |
 
@@ -252,11 +260,11 @@ latitude = 41.88
 longitude = -87.63
 ```
 
-With no `config.toml`, the first run writes one at the reference city of the system's timezone, from `/usr/share/zoneinfo/zone1970.tab` (Los Angeles for `America/Los_Angeles`). `abraxas --set-location LAT,LON` rewrites it, and the daemon rereads it when it is written in place. A `config.toml` that does not parse is never overwritten: The daemon exits with status 78, which `abraxas.service` does not restart. The temperatures and the transitions' timing are constants in `core/abraxas/src/lib.rs`.
+With no `abraxas.toml`, the first run writes one at the reference city of the system's timezone, from `/usr/share/zoneinfo/zone1970.tab` (Los Angeles for `America/Los_Angeles`). `abraxas --set-location LAT,LON` rewrites it, and the daemon rereads it on every save, written in place or renamed over. An `abraxas.toml` that does not parse is never overwritten: The daemon exits with status 78, which `abraxas.service` does not restart. The temperatures and the transitions' timing are constants in `core/abraxas/src/lib.rs`.
 
 ## cherrypie's config
 
-cherrypie reads `~/.config/cherrypie/config.toml`, or `-c PATH`, and rereads it on every save, written in place or renamed over. The file need not exist; cherrypie then learns rules into it. One that exists but does not parse stops the daemon with status 78, which `cherrypie.service` does not restart.
+cherrypie reads `~/.config/demiurge/cherrypie.toml`, or `-c PATH`, and rereads it on every save, written in place or renamed over. The file need not exist; cherrypie then learns rules into it. One that exists but does not parse stops the daemon with status 78, which `cherrypie.service` does not restart.
 
 ### Rules
 
@@ -281,7 +289,7 @@ Each `[[rule]]` has at least one matcher, and any actions. Every matcher but `ty
 | `focus` | `bool` | Focus it |
 | `remember` | `bool` | Write where you leave it into this rule |
 
-The named positions are `center`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `left`, `right`, `top` and `bottom`. Positions and percentages are of the monitor's work area, so a centered window sits below the bar. A fullscreen window keeps its own geometry. Where several rules match, a later rule's actions override an earlier one's.
+The named positions are `center`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `left`, `right`, `top` and `bottom`. They, percentages and numbers in quotes (`["100", "50%"]`) are of the monitor's work area, so a centered window sits below the bar. Plain numbers (`[0, 38]`) are a point of the whole layout, bar and other monitors included. A fullscreen window keeps its own geometry. Where several rules match, a later rule's actions override an earlier one's.
 
 ```toml
 [[rule]]

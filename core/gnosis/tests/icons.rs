@@ -9,28 +9,11 @@ use std::time::{Duration, Instant};
 use gnosis::icons::{Dirs, Icons, Theme};
 use gnosis::svg;
 
-// A square of one colour, as an SVG.
-fn square(colour: &str) -> String {
-    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="{colour}"/></svg>"#)
-}
-
-// A theme under `base`: Its folders, each with the keys of its group, and
-// the themes it inherits.
-fn theme(base: &Path, name: &str, inherits: &str, folders: &[(&str, &str)]) {
-    let dirs: Vec<&str> = folders.iter().map(|(dir, _)| *dir).collect();
-    let mut index = format!("[Icon Theme]\nName={name}\nInherits={inherits}\nDirectories={}\n", dirs.join(","));
-    for (dir, keys) in folders {
-        index.push_str(&format!("\n[{dir}]\n{keys}\n"));
-        std::fs::create_dir_all(base.join(name).join(dir)).unwrap();
-    }
-    std::fs::write(base.join(name).join("index.theme"), index).unwrap();
-}
-
-fn icon(base: &Path, at: &str, colour: &str) {
-    let file = base.join(at);
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(file, square(colour)).unwrap();
-}
+#[path = "common/snapshots.rs"]
+mod snapshots;
+#[path = "common/theme.rs"]
+mod theme;
+use theme::{Rgb, icon, theme};
 
 fn found(theme: &Theme, base: &Path, name: &str) -> Option<String> {
     theme.find(name).map(|file| file.strip_prefix(base).expect("under the base").to_string_lossy().into_owned())
@@ -38,18 +21,13 @@ fn found(theme: &Theme, base: &Path, name: &str) -> Option<String> {
 
 // An icon painted on a ground of its own, and a pixel of it.
 fn painted(icon: &cairo::ImageSurface) -> impl Fn(i32, i32) -> (u8, u8, u8, u8) + use<> {
-    let mut ground = cairo::ImageSurface::create(cairo::Format::ARgb32, icon.width(), icon.height()).unwrap();
-    {
-        let cr = cairo::Context::new(&ground).unwrap();
-        cr.set_source_surface(icon, 0.0, 0.0).unwrap();
-        cr.paint().unwrap();
-    }
-    let stride = ground.stride() as usize;
-    let data = ground.data().unwrap().to_vec();
-    move |x: i32, y: i32| {
-        let at = y as usize * stride + x as usize * 4;
-        (data[at + 2], data[at + 1], data[at], data[at + 3])
-    }
+    let ground = cairo::ImageSurface::create(cairo::Format::ARgb32, icon.width(), icon.height()).unwrap();
+    let cr = cairo::Context::new(&ground).unwrap();
+    cr.set_source_surface(icon, 0.0, 0.0).unwrap();
+    cr.paint().unwrap();
+    drop(cr);
+    let pixel = snapshots::pixels(ground);
+    move |x: i32, y: i32| pixel(f64::from(x), f64::from(y))
 }
 
 // What `ask` is answered once nothing it asked for is on its way: The icons
@@ -70,9 +48,15 @@ fn landed(icons: &mut Icons, ask: impl Fn(&Icons) -> Option<cairo::ImageSurface>
     }
 }
 
-const RED: (u8, u8, u8, u8) = (255, 0, 0, 255);
-const GREEN: (u8, u8, u8, u8) = (0, 255, 0, 255);
-const BLUE: (u8, u8, u8, u8) = (0, 0, 255, 255);
+// The colours of the icons written, and an icon's drawn whole.
+const RED: Rgb = (255, 0, 0);
+const GREEN: Rgb = (0, 255, 0);
+const BLUE: Rgb = (0, 0, 255);
+const PINK: Rgb = (255, 0, 255);
+
+fn whole((r, g, b): Rgb) -> (u8, u8, u8, u8) {
+    (r, g, b, 255)
+}
 
 #[test]
 fn an_icon_is_found_in_the_folder_of_its_size_and_else_in_the_nearest() {
@@ -92,16 +76,16 @@ fn an_icon_is_found_in_the_folder_of_its_size_and_else_in_the_nearest() {
         ],
     );
     for dir in ["places/48", "places/32", "places/16", "scalable/places", "places/18", "places/20"] {
-        icon(base, &format!("probe/{dir}/folder.svg"), "#ff0000");
+        icon(base, &format!("probe/{dir}/folder.svg"), RED);
     }
     for dir in ["places/48", "places/32"] {
-        icon(base, &format!("probe/{dir}/user-home.svg"), "#ff0000");
+        icon(base, &format!("probe/{dir}/user-home.svg"), RED);
     }
     for dir in ["places/48", "scalable/places", "places/18"] {
-        icon(base, &format!("probe/{dir}/computer.svg"), "#ff0000");
+        icon(base, &format!("probe/{dir}/computer.svg"), RED);
     }
     for dir in ["places/32", "places/20"] {
-        icon(base, &format!("probe/{dir}/user-desktop.svg"), "#ff0000");
+        icon(base, &format!("probe/{dir}/user-desktop.svg"), RED);
     }
     let sixteen = Theme::load("probe", &[base.to_path_buf()], 16);
     // The folder of that very size, though others are listed before it.
@@ -137,16 +121,16 @@ fn a_theme_falls_back_on_those_it_inherits_and_on_hicolor() {
     theme(base, "other", "", &[places]);
     theme(base, "hicolor", "", &[places]);
     theme(base, "apart", "", &[places]);
-    icon(base, "child/places/64/folder.svg", "#ff0000");
+    icon(base, "child/places/64/folder.svg", RED);
     for name in ["parent", "grand", "other", "hicolor", "apart"] {
-        icon(base, &format!("{name}/places/16/folder.svg"), "#ff0000");
+        icon(base, &format!("{name}/places/16/folder.svg"), RED);
     }
-    icon(base, "grand/places/16/user-home.svg", "#ff0000");
-    icon(base, "other/places/16/user-home.svg", "#ff0000");
-    icon(base, "other/places/16/computer.svg", "#ff0000");
-    icon(base, "hicolor/places/16/computer.svg", "#ff0000");
-    icon(base, "hicolor/places/16/user-trash.svg", "#ff0000");
-    icon(base, "apart/places/16/user-desktop.svg", "#ff0000");
+    icon(base, "grand/places/16/user-home.svg", RED);
+    icon(base, "other/places/16/user-home.svg", RED);
+    icon(base, "other/places/16/computer.svg", RED);
+    icon(base, "hicolor/places/16/computer.svg", RED);
+    icon(base, "hicolor/places/16/user-trash.svg", RED);
+    icon(base, "apart/places/16/user-desktop.svg", RED);
 
     let child = Theme::load("child", &[base.to_path_buf()], 16);
     // The theme's own, though of another size, before a parent's of the
@@ -183,14 +167,14 @@ fn a_themes_files_lie_under_any_base_in_the_folders_its_index_sizes() {
             ("unsized", "Context=Places"),
         ],
     );
-    icon(&system, "probe/places/16/folder.svg", "#ff0000");
-    icon(&own, "probe/places/16/folder.svg", "#ff0000");
-    icon(&own, "probe/places/16/user-home.svg", "#ff0000");
-    icon(&system, "probe/apps/16/gimp.svg", "#ff0000");
-    icon(&system, "probe/places/16@2x/computer.svg", "#ff0000");
-    icon(&system, "probe/bare/16/user-trash.svg", "#ff0000");
-    icon(&system, "probe/unsized/user-desktop.svg", "#ff0000");
-    icon(&system, "probe/unlisted/folder-music.svg", "#ff0000");
+    icon(&system, "probe/places/16/folder.svg", RED);
+    icon(&own, "probe/places/16/folder.svg", RED);
+    icon(&own, "probe/places/16/user-home.svg", RED);
+    icon(&system, "probe/apps/16/gimp.svg", RED);
+    icon(&system, "probe/places/16@2x/computer.svg", RED);
+    icon(&system, "probe/bare/16/user-trash.svg", RED);
+    icon(&system, "probe/unsized/user-desktop.svg", RED);
+    icon(&system, "probe/unlisted/folder-music.svg", RED);
     let bases = [own.clone(), system.clone(), tmp.path().join("none")];
     let probe = Theme::load("probe", &bases, 16);
     let at = |name: &str| probe.find(name).map(|file| file.strip_prefix(tmp.path()).unwrap().to_string_lossy().into_owned());
@@ -206,18 +190,14 @@ fn a_themes_files_lie_under_any_base_in_the_folders_its_index_sizes() {
     assert_eq!((at("computer"), at("user-desktop"), at("folder-music")), (None, None, None));
 }
 
-// The directories a view's icons are read from: A theme named `probe` and
-// a MIME database, written under `base`.
+// A theme of icons 16 and 32 pixels large, and the types of a few names.
 fn dirs(base: &Path) -> Dirs {
-    theme(
-        &base.join("icons"),
-        "probe",
-        "",
-        &[("places/16", "Size=16\nContext=Places\nType=Fixed"), ("mimetypes/16", "Size=16\nContext=MimeTypes\nType=Fixed"), ("mimetypes/32", "Size=32\nContext=MimeTypes\nType=Fixed")],
-    );
-    std::fs::create_dir_all(base.join("mime")).unwrap();
-    std::fs::write(base.join("mime/globs2"), "50:text/plain:*.txt\n50:text/rust:*.rs\n50:image/png:*.png\n50:application/x-odd:*.odd\n").unwrap();
-    Dirs { icons: vec![base.join("icons")], mime: vec![base.join("mime")] }
+    let folders = [
+        ("places/16", "Size=16\nContext=Places\nType=Fixed"),
+        ("mimetypes/16", "Size=16\nContext=MimeTypes\nType=Fixed"),
+        ("mimetypes/32", "Size=32\nContext=MimeTypes\nType=Fixed"),
+    ];
+    theme::dirs(base, &folders, "50:text/plain:*.txt\n50:text/rust:*.rs\n50:image/png:*.png\n50:application/x-odd:*.odd\n")
 }
 
 #[test]
@@ -225,10 +205,10 @@ fn a_view_is_handed_the_icon_of_a_name_and_of_a_file() {
     let tmp = tempfile::tempdir().unwrap();
     let base: PathBuf = tmp.path().to_path_buf();
     let dirs = dirs(&base);
-    icon(&base, "icons/probe/places/16/folder.svg", "#ff0000");
-    icon(&base, "icons/probe/mimetypes/16/text-plain.svg", "#00ff00");
-    icon(&base, "icons/probe/mimetypes/16/text-x-generic.svg", "#0000ff");
-    icon(&base, "icons/probe/mimetypes/16/unknown.svg", "#ff00ff");
+    icon(&base, "icons/probe/places/16/folder.svg", RED);
+    icon(&base, "icons/probe/mimetypes/16/text-plain.svg", GREEN);
+    icon(&base, "icons/probe/mimetypes/16/text-x-generic.svg", BLUE);
+    icon(&base, "icons/probe/mimetypes/16/unknown.svg", PINK);
     std::fs::write(base.join("icons/probe/mimetypes/16/application-x-odd.svg"), "<svg").unwrap();
     // A PNG of another size: Half red, half green, 32 across.
     {
@@ -251,27 +231,27 @@ fn a_view_is_handed_the_icon_of_a_name_and_of_a_file() {
         painted(&icon)(8, 8)
     };
     // By name: The first of those asked for that the theme has.
-    assert_eq!(colour(landed(&mut icons, |icons| icons.icon(&["folder"]))), RED);
-    assert_eq!(colour(landed(&mut icons, |icons| icons.icon(&["user-home", "folder"]))), RED);
+    assert_eq!(colour(landed(&mut icons, |icons| icons.icon(&["folder"]))), whole(RED));
+    assert_eq!(colour(landed(&mut icons, |icons| icons.icon(&["user-home", "folder"]))), whole(RED));
     assert!(landed(&mut icons, |icons| icons.icon(&["user-home", "computer"])).is_none());
     assert!(icons.icon(&[]).is_none());
     // By a file's name: Its type's own icon, its kind's where the theme
     // has not that, and the one for a file of no kind where the name
     // tells nothing or the theme has neither. This theme keeps that as
     // `unknown`, having none of the two before it.
-    assert_eq!(colour(landed(&mut icons, |icons| icons.file("notes.txt"))), GREEN);
-    assert_eq!(colour(landed(&mut icons, |icons| icons.file("NOTES.TXT"))), GREEN);
-    assert_eq!(colour(landed(&mut icons, |icons| icons.file("main.rs"))), BLUE);
-    assert_eq!(colour(landed(&mut icons, |icons| icons.file("notes"))), (255, 0, 255, 255));
+    assert_eq!(colour(landed(&mut icons, |icons| icons.file("notes.txt"))), whole(GREEN));
+    assert_eq!(colour(landed(&mut icons, |icons| icons.file("NOTES.TXT"))), whole(GREEN));
+    assert_eq!(colour(landed(&mut icons, |icons| icons.file("main.rs"))), whole(BLUE));
+    assert_eq!(colour(landed(&mut icons, |icons| icons.file("notes"))), whole(PINK));
     // An icon that does not draw is none, and what stands in after it is
     // looked for: The file's kind has no icon here, a file of no kind has.
-    assert_eq!(colour(landed(&mut icons, |icons| icons.file("thing.odd"))), (255, 0, 255, 255));
+    assert_eq!(colour(landed(&mut icons, |icons| icons.file("thing.odd"))), whole(PINK));
     // A PNG of another size is drawn at the size asked: Its left half
     // red, its right green.
     let png = landed(&mut icons, |icons| icons.file("shot.png")).expect("the png");
     assert_eq!((png.width(), png.height()), (16, 16));
     let at = painted(&png);
-    assert_eq!((at(3, 8), at(12, 8)), (RED, GREEN));
+    assert_eq!((at(3, 8), at(12, 8)), (whole(RED), whole(GREEN)));
     // Asked again, the same picture and not another drawn.
     let (first, again) = (icons.file("notes.txt").unwrap(), icons.file("other.txt").unwrap());
     assert_eq!(first.to_raw_none(), again.to_raw_none());
@@ -293,7 +273,7 @@ fn icons_are_drawn_on_a_thread_of_their_own_that_rings_as_each_lands() {
     let tmp = tempfile::tempdir().unwrap();
     let base: PathBuf = tmp.path().to_path_buf();
     let dirs = dirs(&base);
-    icon(&base, "icons/probe/places/16/folder.svg", "#ff0000");
+    icon(&base, "icons/probe/places/16/folder.svg", RED);
     let mut icons = Icons::new("probe", &dirs, 16);
     let fd = icons.fd();
     assert!(fd >= 0);
@@ -301,7 +281,7 @@ fn icons_are_drawn_on_a_thread_of_their_own_that_rings_as_each_lands() {
     // the icon is there once it has landed.
     assert!(icons.icon(&["folder"]).is_none());
     let folder = landed(&mut icons, |icons| icons.icon(&["folder"])).expect("the folder's icon");
-    assert_eq!(painted(&folder)(8, 8), RED);
+    assert_eq!(painted(&folder)(8, 8), whole(RED));
     // Each answer rings the descriptor, one the theme has not among them.
     assert!(icons.icon(&["computer"]).is_none() && !icons.settled());
     let mut wait = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -320,7 +300,7 @@ fn icons_are_drawn_on_a_thread_of_their_own_that_rings_as_each_lands() {
     assert!(!icons.on() && icons.settled() && icons.fd() == fd);
     icons.theme("probe");
     let again = landed(&mut icons, |icons| icons.icon(&["folder"])).expect("the folder's icon drawn anew");
-    assert_eq!(painted(&again)(8, 8), RED);
+    assert_eq!(painted(&again)(8, 8), whole(RED));
 }
 
 #[test]
@@ -336,7 +316,7 @@ fn an_svg_is_drawn_to_fit_its_square_and_one_that_is_none_is_told_of() {
         svg::draw(&wide, &cr, 20.0).expect("the svg drawn");
     }
     let at = painted(&ground);
-    assert_eq!((at(1, 10), at(18, 10), at(10, 6), at(10, 13)), (BLUE, BLUE, BLUE, BLUE));
+    assert_eq!([at(1, 10), at(18, 10), at(10, 6), at(10, 13)], [whole(BLUE); 4]);
     assert_eq!((at(10, 2).3, at(10, 17).3), (0, 0));
 
     let cr = cairo::Context::new(&ground).unwrap();

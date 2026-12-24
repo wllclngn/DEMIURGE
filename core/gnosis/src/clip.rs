@@ -4,7 +4,8 @@
 // x-special/gnome-copied-files says besides whether they were copied or
 // cut, which Nautilus, Thunar, Nemo and the rest read and write; plain text
 // is the paths, for a terminal or an editor. Text of GNOSIS's own, what is
-// selected in a field of it, goes there as plain text in its several names.
+// selected in a field of it, is the window's to put there
+// (demiurge_core::window).
 
 use std::path::{Path, PathBuf};
 
@@ -16,10 +17,6 @@ pub const TEXT: &str = "text/plain;charset=utf-8";
 
 /// The types a clip of files is offered in, the one that says most first.
 pub const OFFERED: [&str; 3] = [GNOME, URI_LIST, TEXT];
-
-/// The types text is offered in, and read in where another program offers
-/// one: The first of them it does.
-pub const TEXTS: [&str; 4] = [TEXT, "text/plain", "UTF8_STRING", "STRING"];
 
 fn uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
@@ -44,7 +41,7 @@ pub fn offer(paths: &[PathBuf], cut: bool, mime: &str) -> Option<Vec<u8>> {
 fn path_of(line: &str) -> Option<PathBuf> {
     let rest = line.trim().strip_prefix("file://")?;
     let path = &rest[rest.find('/')?..];
-    Some(PathBuf::from(url_decode(path)))
+    Some(url_decode(path))
 }
 
 /// The files `data` names as `mime` carries them, and whether they were
@@ -59,12 +56,6 @@ pub fn read(mime: &str, data: &[u8]) -> Option<(Vec<PathBuf>, bool)> {
     };
     let paths: Vec<PathBuf> = lines.filter_map(path_of).collect();
     (!paths.is_empty()).then_some((paths, cut))
-}
-
-/// The type to read text in, of those another program offers; None where
-/// it offers none of them.
-pub fn text(offered: &[String]) -> Option<&'static str> {
-    TEXTS.into_iter().find(|mime| offered.iter().any(|offered| offered == mime))
 }
 
 /// The type to read a clip of files in, of those another program offers:

@@ -3,9 +3,11 @@
 //! Restricts the process to the syscalls its event loop makes once the
 //! filter is on: The set montauk's --trace-syscall-set measured over the
 //! daemon's paths in its tests, and the one a path those runs did not take
-//! needs, named beside its number. uretprobe, which montauk's own probes
-//! make and the kernel passes through every filter, is not among them. Uses
-//! raw BPF instructions + prctl(PR_SET_SECCOMP). No libseccomp.
+//! needs, named beside its number. clock_gettime is not among them: The
+//! daemon has the time of time(), which the vDSO answers whatever clock the
+//! kernel is on. Nor is uretprobe, which montauk's own probes make and the
+//! kernel passes through every filter. Uses raw BPF instructions +
+//! prctl(PR_SET_SECCOMP). No libseccomp.
 //!
 //! SECCOMP_RET_KILL_PROCESS on any syscall not in the whitelist.
 

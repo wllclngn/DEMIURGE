@@ -81,7 +81,8 @@ unsafe fn make_attr() -> libc::posix_spawnattr_t {
 }
 
 // Returns true if `cmd` contains shell metacharacters that require sh -c
-// for correct interpretation (env expansion, quoting, redirects, pipes, globs).
+// for correct interpretation (env expansion, quoting, redirects, pipes, globs)
+// or sets a variable for its command, as in `LANG=C date`.
 // Whitespace alone is not a metacharacter -- simple multi-arg commands like
 // "brightnessctl set 5%+" still take the fast direct-exec path.
 pub fn needs_shell(cmd: &str) -> bool {
@@ -89,7 +90,7 @@ pub fn needs_shell(cmd: &str) -> bool {
         '$' | '`' | '"' | '\'' | '\\' | '~' | '*' | '?'
         | '[' | ']' | '{' | '}' | '(' | ')' | '|' | '&'
         | ';' | '<' | '>' | '!' | '#'
-    ))
+    )) || cmd.split_whitespace().next().is_some_and(|word| word.contains('='))
 }
 
 /// PATH with this binary's own directory first: DEMIURGE's binaries live in

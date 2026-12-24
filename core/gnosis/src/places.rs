@@ -74,7 +74,7 @@ pub fn read_from(home: &Path, config: &Path) -> Vec<Place> {
                 Some((uri, label)) => (uri, Some(label.trim().to_string()).filter(|label| !label.is_empty())),
                 None => (rest, None),
             };
-            add(label, PathBuf::from(fs::url_decode(uri)), "folder");
+            add(label, fs::url_decode(uri), "folder");
         }
     }
 

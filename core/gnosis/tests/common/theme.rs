@@ -1,7 +1,6 @@
-// An icon theme of squares, each of one colour, and a MIME database that
-// knows text files, written under a folder of the test's: What a view's
-// icons are drawn from in the tests that draw them, and a view waited on
-// until they have landed.
+// An icon theme of squares, each of one colour, and a MIME database, written
+// under a folder of the test's: What a view's icons are drawn from in the
+// tests that draw them, and a view waited on until they have landed.
 
 #![allow(dead_code)]
 
@@ -20,31 +19,52 @@ pub const TEXT: Rgb = (0, 255, 0);
 pub const UNKNOWN: Rgb = (255, 255, 0);
 pub const DRIVE: Rgb = (255, 128, 0);
 
-/// The theme `probe` and the database under `base`, and the directories
-/// a view finds them in.
-pub fn probe(base: &Path) -> Dirs {
-    let theme = base.join("icons/probe");
-    let folders = ["places/16", "mimetypes/16", "devices/16"];
-    let mut index = format!("[Icon Theme]\nName=probe\nDirectories={}\n", folders.join(","));
-    for (folder, context) in folders.iter().zip(["Places", "MimeTypes", "Devices"]) {
-        index.push_str(&format!("\n[{folder}]\nSize=16\nContext={context}\nType=Fixed\n"));
-        std::fs::create_dir_all(theme.join(folder)).unwrap();
+/// A theme under `base`: Its folders, each with the keys of its group, and
+/// the themes it inherits.
+pub fn theme(base: &Path, name: &str, inherits: &str, folders: &[(&str, &str)]) {
+    let dirs: Vec<&str> = folders.iter().map(|(dir, _)| *dir).collect();
+    let mut index = format!("[Icon Theme]\nName={name}\nInherits={inherits}\nDirectories={}\n", dirs.join(","));
+    for (dir, keys) in folders {
+        index.push_str(&format!("\n[{dir}]\n{keys}\n"));
+        std::fs::create_dir_all(base.join(name).join(dir)).unwrap();
     }
-    std::fs::write(theme.join("index.theme"), index).unwrap();
-    let icons = [
+    std::fs::write(base.join(name).join("index.theme"), index).unwrap();
+}
+
+/// The icon `at` under `base`, a square of one colour as an SVG.
+pub fn icon(base: &Path, at: &str, (r, g, b): Rgb) {
+    let file = base.join(at);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="rgb({r},{g},{b})"/></svg>"#);
+    std::fs::write(file, svg).unwrap();
+}
+
+/// The directories a view's icons are read from: The theme `probe` of these
+/// folders and the MIME types of these names, written under `base`.
+pub fn dirs(base: &Path, folders: &[(&str, &str)], globs: &str) -> Dirs {
+    theme(&base.join("icons"), "probe", "", folders);
+    std::fs::create_dir_all(base.join("mime")).unwrap();
+    std::fs::write(base.join("mime/globs2"), globs).unwrap();
+    Dirs { icons: vec![base.join("icons")], mime: vec![base.join("mime")] }
+}
+
+/// The theme and the MIME types a view's rows and places are drawn from.
+pub fn probe(base: &Path) -> Dirs {
+    for (at, colour) in [
         ("places/16/folder", FOLDER),
         ("places/16/user-home", HOME),
         ("mimetypes/16/text-plain", TEXT),
         ("mimetypes/16/unknown", UNKNOWN),
         ("devices/16/drive-harddisk", DRIVE),
-    ];
-    for (name, (r, g, b)) in icons {
-        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="rgb({r},{g},{b})"/></svg>"#);
-        std::fs::write(theme.join(format!("{name}.svg")), svg).unwrap();
+    ] {
+        icon(base, &format!("icons/probe/{at}.svg"), colour);
     }
-    std::fs::create_dir_all(base.join("mime")).unwrap();
-    std::fs::write(base.join("mime/globs2"), "50:text/plain:*.txt\n").unwrap();
-    Dirs { icons: vec![base.join("icons")], mime: vec![base.join("mime")] }
+    let folders = [
+        ("places/16", "Size=16\nContext=Places\nType=Fixed"),
+        ("mimetypes/16", "Size=16\nContext=MimeTypes\nType=Fixed"),
+        ("devices/16", "Size=16\nContext=Devices\nType=Fixed"),
+    ];
+    dirs(base, &folders, "50:text/plain:*.txt\n")
 }
 
 /// The view once every icon it draws has landed: Drawn, which asks for

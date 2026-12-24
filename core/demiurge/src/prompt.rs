@@ -16,6 +16,9 @@ pub enum Key {
     Run(String),
     /// Escape, or Enter on nothing: The prompt closes.
     Closed,
+    /// A character typed or taken away: The key does it again while it is
+    /// held.
+    Edited,
     /// Anything else: The prompt stays open.
     Open,
 }
@@ -42,10 +45,12 @@ impl Prompt {
             }
             // BackSpace
             0xff08 => {
-                if self.cursor > 0 {
-                    self.input.remove(self.cursor - 1);
-                    self.cursor -= 1;
+                // A completion taken may hold letters of more than a byte.
+                if let Some(last) = self.input[..self.cursor].chars().next_back() {
+                    self.cursor -= last.len_utf8();
+                    self.input.remove(self.cursor);
                     self.completion = find_completion(executables, &self.input);
+                    return Key::Edited;
                 }
                 if self.input.is_empty() {
                     self.completion = None;
@@ -56,6 +61,7 @@ impl Prompt {
                 self.input.insert(self.cursor, sym as u8 as char);
                 self.cursor += 1;
                 self.completion = find_completion(executables, &self.input);
+                return Key::Edited;
             }
             _ => {}
         }
@@ -77,7 +83,8 @@ pub fn scan_path() -> Vec<String> {
             Err(_) => continue,
         };
         for entry in entries.flatten() {
-            let meta = match entry.metadata() {
+            // Of what a link leads to, as it is that which runs.
+            let meta = match std::fs::metadata(entry.path()) {
                 Ok(m) => m,
                 Err(_) => continue,
             };

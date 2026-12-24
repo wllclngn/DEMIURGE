@@ -21,6 +21,8 @@ use demiurge_core::bar::{Painter, Panel, View};
 use demiurge_core::config::Config;
 use demiurge_core::torrentius;
 
+use crate::cycle::Tile;
+
 pub struct Bar {
     painter: Painter,
     // Each monitor's bar and its texture, by monitor index.
@@ -30,9 +32,9 @@ pub struct Bar {
     // Each titled window's bar: Its title, focus and width as drawn, and
     // its pixels.
     titles: std::collections::HashMap<u64, (String, bool, u32, TextureBuffer<GlesTexture>)>,
-    // The Alt+Tab overlay's panel: Its size, columns, titles and choice as
+    // The Alt+Tab overlay's panel: Its size, columns, tiles and choice as
     // drawn, and its pixels.
-    cycle_panel: Option<((i32, i32), i32, Vec<String>, usize, TextureBuffer<GlesTexture>)>,
+    cycle_panel: Option<((i32, i32), i32, Vec<Tile>, usize, TextureBuffer<GlesTexture>)>,
 }
 
 impl Bar {
@@ -171,22 +173,23 @@ impl Bar {
     }
 
     /// The Alt+Tab overlay's panel at `location`, `size` big, its tiles in
-    /// `cols` columns: Each tile framed, the chosen one in the accent, its
-    /// title under it.
+    /// `cols` columns: An outline against each window's thumbnail, the
+    /// accent's and two pixels on the chosen one, and each one's title under
+    /// it, a minimized window's dim after the mark the tag menu gives it.
     pub fn cycle_element(
         &mut self,
         renderer: &mut GlesRenderer,
         location: (i32, i32),
         size: (i32, i32),
         cols: i32,
-        titles: &[String],
+        tiles: &[Tile],
         chosen: usize,
     ) -> Result<TextureRenderElement<GlesTexture>, String> {
         use crate::cycle::{LABEL_H, PAD, TILE_H, TILE_W};
         let drawn = self
             .cycle_panel
             .as_ref()
-            .is_some_and(|(s, c, t, ch, _)| *s == size && *c == cols && t.as_slice() == titles && *ch == chosen);
+            .is_some_and(|(s, c, t, ch, _)| *s == size && *c == cols && t.as_slice() == tiles && *ch == chosen);
         if !drawn {
             let (w, h) = size;
             let (mut surface, cr) = torrentius::new_surface(w, h)?;
@@ -201,16 +204,23 @@ impl Bar {
             cr.set_line_width(1.0);
             cr.rectangle(0.5, 0.5, w as f64 - 1.0, h as f64 - 1.0);
             let _ = cr.stroke();
-            for (i, title) in titles.iter().enumerate() {
+            for (i, tile) in tiles.iter().enumerate() {
                 let i = i as i32;
                 let (tx, ty) = (PAD + (i % cols) * (TILE_W + PAD), PAD + (i / cols) * (TILE_H + LABEL_H + PAD));
-                let (ink, line) = if i as usize == chosen { (style.tag_focused_bg, 3.0) } else { (style.tag_empty_fg, 1.0) };
+                // The line lies outside the thumbnail, whole pixels of it.
+                let (ink, line) = if i as usize == chosen { (style.tag_focused_bg, 2.0) } else { (style.tag_empty_fg, 1.0) };
+                let (x, y) = ((tx + (TILE_W - tile.size.0) / 2) as f64, (ty + (TILE_H - tile.size.1) / 2) as f64);
                 cr.set_source_rgb(ink.0, ink.1, ink.2);
                 cr.set_line_width(line);
-                cr.rectangle(tx as f64 - 3.0, ty as f64 - 3.0, TILE_W as f64 + 6.0, TILE_H as f64 + 6.0);
+                cr.rectangle(x - line / 2.0, y - line / 2.0, tile.size.0 as f64 + line, tile.size.1 as f64 + line);
                 let _ = cr.stroke();
-                layout.set_text(if title.is_empty() { "(untitled)" } else { title });
-                cr.set_source_rgb(style.fg.0, style.fg.1, style.fg.2);
+                let title = if tile.title.is_empty() { "(untitled)" } else { tile.title.as_str() };
+                let ink = if tile.minimized { style.tag_empty_fg } else { style.fg };
+                match tile.minimized {
+                    true => layout.set_text(&format!("{} {}", demiurge_core::menu::MARK, title)),
+                    false => layout.set_text(title),
+                }
+                cr.set_source_rgb(ink.0, ink.1, ink.2);
                 cr.move_to(tx as f64, (ty + TILE_H + 6) as f64);
                 pangocairo::functions::show_layout(&cr, &layout);
             }
@@ -230,7 +240,7 @@ impl Bar {
                 .map_err(|e| format!("import_memory: {}", e))?;
             let opaque = Rectangle::<i32, Buffer>::from_size(buffer_size);
             let buffer = TextureBuffer::from_texture(renderer, texture, 1, Transform::Normal, Some(vec![opaque]));
-            self.cycle_panel = Some((size, cols, titles.to_vec(), chosen, buffer));
+            self.cycle_panel = Some((size, cols, tiles.to_vec(), chosen, buffer));
         }
         let buffer = &self.cycle_panel.as_ref().ok_or("cycle panel missing")?.4;
         Ok(TextureRenderElement::from_texture_buffer(

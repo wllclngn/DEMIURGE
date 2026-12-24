@@ -81,9 +81,9 @@ pub fn sized_mode(modes: &[Timing], size: (u16, u16)) -> Option<usize> {
 // that previously panicked on a degenerate display config.
 //
 // Deref<Target = [Monitor]> means &Monitors autoderefs to &[Monitor] in
-// argument position, so callers that accept &[Monitor] (set_workarea,
-// build_panels, etc.) need no signature change. Inherent first() shadows
-// slice::first via method resolution, returning the infallible variant.
+// argument position, so callers that accept &[Monitor] need no signature
+// change. Inherent first() shadows slice::first via method resolution,
+// returning the infallible variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Monitors(Vec<Monitor>);
 

@@ -20,6 +20,7 @@ use smithay::reexports::calloop::{Interest, RegistrationToken};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -34,7 +35,7 @@ use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::seat::WaylandFocus;
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source};
 use smithay::wayland::selection::data_device::{
-    DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
+    DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, default_action_chooser, set_data_device_focus,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState, SessionLocker};
@@ -176,10 +177,14 @@ pub struct ManagedClient {
     pub saved_fullscreen: Option<(i32, i32, u32, u32)>,
     // Set while zoomed to the work area; what Super+- returns to.
     pub saved_zoom: Option<Zoom>,
-    // Hidden on its tag until the tag menu or its activation brings it back.
+    // Hidden on its tag until Alt+Tab, the tag menu or its activation brings
+    // it back.
     pub minimized: bool,
     // The title bar's height it shows, inside its x, y, w and h: 0 without.
     pub decor: u32,
+    // Its title bar hidden by toggle_title_bar: The compositor draws none on
+    // it and tells it that it has one, so it draws none of its own.
+    pub bar_hidden: bool,
     // Fullscreen by its size alone: An X11 window that asked for its
     // monitor's size and set no state. Another size takes it out again.
     pub fills: bool,
@@ -288,11 +293,19 @@ pub struct Wm {
     pub prompt: Option<Prompt>,
     executables: Vec<String>,
 
+    // The key held that acts again while it is held (input.rs), and
+    // [input.keyboard]'s repeat for it: The wait before its first repeat
+    // and between two. And how many binds' commands are still running,
+    // which a held bind waits for.
+    pub(crate) held: Option<crate::input::Held>,
+    pub(crate) repeat: (Duration, Duration),
+    pub(crate) notices_due: usize,
+    // The modifier bound alone that is down by itself, and what it will do
+    // as it is let go (input.rs).
+    pub(crate) tap: Option<(smithay::input::keyboard::Keycode, Action)>,
+
     // A window being moved or resized with the pointer.
     pub(crate) drag: Option<crate::drag::Drag>,
-
-    // DEMIURGE's settings served to XWayland's X11 apps.
-    pub(crate) xsettings: Option<crate::xsettings::XSettings>,
 
     // [general] title_bars.
     pub(crate) title_bars: bool,
@@ -341,10 +354,11 @@ pub struct Wm {
     // The keymap the keyboard has (layout, variant, options), which a
     // reload changes only when the config's differs.
     pub(crate) keymap: (String, String, String),
-    // The settings XSETTINGS carries, the serial they were last published
-    // with, and the font DPI the monitors lit then asked for.
+    // The settings XSETTINGS carries, those the X11 window manager's
+    // manager holds, as it was last given each since XWayland came up, and
+    // the font DPI the monitors lit asked for then.
     pub(crate) xsettings_values: demiurge_core::xsettings::Settings,
-    pub(crate) xsettings_serial: u32,
+    pub(crate) xsettings_given: Vec<(&'static str, demiurge_core::xsettings::Value)>,
     pub(crate) xsettings_dpi: u32,
     // What each toplevel asked of xdg-decoration, for title bars turned
     // on or off by a reload.
@@ -352,7 +366,14 @@ pub struct Wm {
         smithay::wayland::shell::xdg::ToplevelSurface,
         smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
     )>,
+    // What each surface asked of KDE's server-decoration, the one GTK reads.
+    pub(crate) kde_asks: Vec<crate::titlebar::KdeAsk>,
     pub(crate) sleep_pending: bool,
+    // logind's hold on the machine's sleep, let go once the lock is on the
+    // screen; and whether logind is putting the machine to sleep, from its
+    // word of it until the hold it takes as the machine wakes.
+    pub(crate) sleep_hold: Option<OwnedFd>,
+    pub(crate) sleeping: bool,
     // The system menu's rows, [[system_menu]]'s or the shipped menu's.
     pub system_menu: Vec<crate::system_menu::Entry>,
 
@@ -368,8 +389,9 @@ pub struct Wm {
     // a named cursor the compositor draws, or nothing.
     pub pointer_location: Point<f64, Logical>,
     pub cursor_status: CursorImageStatus,
-    // What a drag carries under the pointer, where its client gave it a
-    // surface to carry.
+    // Whether a client's drag is on its way, and what it carries under the
+    // pointer, where the client gave it a surface to carry.
+    pub(crate) carrying: bool,
     pub drag_icon: Option<DragIcon>,
     // [cursor] auto_hide: How long the pointer stays still before the
     // cursor hides (None: never), whether it is hidden, when the pointer
@@ -380,11 +402,13 @@ pub struct Wm {
     hide_pending: bool,
     // [input.idle] lock_seconds: How long without input before the session
     // locks (None: never), when input last came, whether a timer is
-    // waiting, and the surfaces whose idle inhibitors hold the lock off.
+    // waiting, the surfaces whose idle inhibitors hold the lock off, and
+    // whether a program holds idleness off through logind.
     pub(crate) idle_lock_after: Option<Duration>,
     pub(crate) last_input: Instant,
     pub(crate) idle_pending: bool,
     pub(crate) idle_inhibitors: Vec<WlSurface>,
+    pub(crate) idle_held: bool,
     // Blanking after `screensaver_seconds` and power-off after the first
     // DPMS timeout, and whether this idle spell has locked, blanked or
     // powered off yet.
@@ -509,8 +533,11 @@ impl Wm {
             running: true,
             prompt: None,
             executables: Vec::new(),
+            held: None,
+            repeat: crate::reload::held_repeat(&cfg.input.keyboard),
+            notices_due: 0,
+            tap: None,
             drag: None,
-            xsettings: None,
             title_bars: cfg.general.title_bars,
             cycle: None,
             alt_tab_preview: cfg.general.alt_tab_preview,
@@ -530,15 +557,19 @@ impl Wm {
             reload_pending: false,
             keymap: crate::reload::keymap(&cfg.input.keyboard),
             xsettings_values: demiurge_core::xsettings::Settings::of(cfg),
-            xsettings_serial: 0,
+            xsettings_given: Vec::new(),
             xsettings_dpi: 0,
             decoration_asks: Vec::new(),
+            kde_asks: Vec::new(),
             sleep_pending: false,
+            sleep_hold: None,
+            sleeping: false,
             system_menu: crate::system_menu::entries(cfg),
             pending_spawns: Vec::new(),
             notification: None,
             pointer_location: Point::from((0.0, 0.0)),
             cursor_status: CursorImageStatus::Named(CursorIcon::Default),
+            carrying: false,
             drag_icon: None,
             cursor_auto_hide: crate::reload::auto_hide(cfg),
             cursor_hidden: false,
@@ -548,6 +579,7 @@ impl Wm {
             last_input: Instant::now(),
             idle_pending: false,
             idle_inhibitors: Vec::new(),
+            idle_held: false,
             idle_blank_after: crate::reload::idle(cfg)[1],
             idle_off_after: crate::reload::idle(cfg)[2],
             idle_locked: false,
@@ -713,6 +745,18 @@ impl Wm {
                 .filter(|(_, c)| c.tag == tag && !c.fullscreen && !c.floating && !c.minimized)
                 .map(|(i, _)| i)
                 .collect();
+
+            // A tile is not zoomed: A window zoomed as its tag floated ends
+            // its zoom here, and floats again where it was before it.
+            for &i in indices.iter().filter(|_| layout != Layout::Floating) {
+                if let Some(zoom) = self.clients[i].saved_zoom.take() {
+                    let (x, y, w, h) = zoom.geometry;
+                    if !zoom.floated {
+                        self.clients[i].saved_floating = Some(zoom.geometry);
+                    }
+                    self.set_geometry_state(i, x, y, w, h, xdg_toplevel::State::Maximized, false);
+                }
+            }
 
             match layout {
                 Layout::Floating => {
@@ -1017,9 +1061,8 @@ impl Wm {
     }
 
     /// Switch the focused monitor to `tag`. If another monitor already
-    /// shows that tag, the two views swap (XMonad-style) -- a tag is
-    /// visible on at most one monitor. Single-monitor (winit) reduces
-    /// to a plain set.
+    /// shows that tag, the two views swap: A tag is visible on at most one
+    /// monitor.
     pub fn view_tag(&mut self, tag: usize) {
         if tag >= self.num_tags {
             return;
@@ -1069,10 +1112,9 @@ impl Wm {
         self.refocus_active_tag();
     }
 
-    /// Toggle the focused client between tiled and floating. The
-    /// Wayland analog of the X11 _NET_WM_STATE_ABOVE toggle: a floating
-    /// client is excluded from the tile grid and keeps its own
-    /// geometry, sitting above the tiled stack.
+    /// Toggle the focused client between tiled and floating: A floating
+    /// client is excluded from the tile grid and keeps its own geometry,
+    /// above the tiles.
     pub fn toggle_above(&mut self) {
         let id = match self.focused {
             Some(i) => i,
@@ -1080,7 +1122,8 @@ impl Wm {
         };
         if let Some(c) = self.clients.iter_mut().find(|c| c.id == id) {
             c.floating = !c.floating;
-            if !c.floating {
+            // A tile that floated for its zoom alone keeps where it floats.
+            if !c.floating && !c.saved_zoom.as_ref().is_some_and(|zoom| zoom.floated) {
                 c.saved_floating = None;
             }
         }
@@ -1201,11 +1244,6 @@ impl Wm {
     }
 
     /// Central keybind dispatch.
-    /// The WM-state verbs operate on the shared tiling model; the CLI
-    /// shellouts (volume / brightness / media / lock) fire the same
-    /// tools the X11 path uses. The X11-only bar notification + run
-    /// prompt + native screenshot are not yet ported to the Wayland
-    /// bar -- those arms log and return.
     pub fn handle_action(&mut self, action: &Action) {
         match action {
             Action::Spawn(cmd) => self.spawn(cmd),
@@ -1217,16 +1255,13 @@ impl Wm {
                 }
             }
             Action::Quit => self.running = false,
-            // The tag already in view: Its key again opens the tag menu.
-            Action::ViewTag(t) if self.active_tags[self.focused_monitor] == *t => {
-                self.open_tag_menu(self.focused_monitor, true)
-            }
             Action::ViewTag(t) => self.view_tag(*t),
             Action::ViewPrevTag => self.view_prev_tag(),
             Action::ViewNextTag => self.view_next_tag(),
             Action::MoveToTag(t) => self.move_to_tag(*t),
             Action::ToggleAbove => self.toggle_above(),
             Action::ToggleFullscreen => self.toggle_fullscreen(),
+            Action::ToggleTitleBar => self.toggle_title_bar(),
             Action::ZoomIn => {
                 if let Some(id) = self.focused {
                     self.zoom_in(id);
@@ -1332,14 +1367,21 @@ impl Wm {
 
     // A bind's commands, run off the compositor's loop since they wait on
     // their children; the notification they return comes back to it.
-    fn notify_after(&self, work: impl FnOnce() -> String + Send + 'static) {
+    fn notify_after(&mut self, work: impl FnOnce() -> String + Send + 'static) {
         let notices = self.runtime.as_ref().map(|rt| rt.notices.clone());
+        self.notices_due += notices.is_some() as usize;
         std::thread::spawn(move || {
             let text = work();
             if let Some(notices) = notices {
                 let _ = notices.send(text);
             }
         });
+    }
+
+    /// The notification a bind's commands came back with.
+    pub(crate) fn noticed(&mut self, text: String) {
+        self.notices_due = self.notices_due.saturating_sub(1);
+        self.notify(text);
     }
 
     /// Show `text` in the bar in place of the focused window's title for
@@ -1375,20 +1417,24 @@ impl Wm {
     }
 
     // A key while the run prompt is open: Return runs what was typed and
-    // closes it, Escape closes it, anything else edits it.
-    pub(crate) fn prompt_key(&mut self, keysym: u32) {
+    // closes it, Escape closes it, anything else edits it. Whether it typed
+    // or took away a character, which a held key does again.
+    pub(crate) fn prompt_key(&mut self, keysym: u32) -> bool {
         let Some(open) = self.prompt.as_mut() else {
-            return;
+            return false;
         };
-        match open.key(keysym, &self.executables) {
+        let key = open.key(keysym, &self.executables);
+        let edited = matches!(key, prompt::Key::Edited);
+        match key {
             prompt::Key::Run(cmd) => {
                 self.prompt = None;
                 self.spawn(&cmd);
             }
             prompt::Key::Closed => self.prompt = None,
-            prompt::Key::Open => {}
+            prompt::Key::Edited | prompt::Key::Open => {}
         }
         self.queue_redraw();
+        edited
     }
 }
 
@@ -1569,8 +1615,8 @@ impl XdgShellHandler for Wm {
         // (xdg-shell mandates that configure precede any buffer attach).
         // For Tile/Monocle the arrange() pass sends a tile-fit size; for
         // Floating with no geometry of cherrypie's, size=None lets the
-        // client pick its own preferred size (matches the X11
-        // default-window path).
+        // client pick its own preferred size.
+        self.decorate_as_kde_asked(&surface);
         self.unplace(Toplevel::Xdg(surface), false);
     }
 
@@ -1739,6 +1785,7 @@ impl Wm {
             saved_zoom: None,
             minimized: false,
             decor: 0,
+            bar_hidden: false,
             fills: false,
         });
         // At the ring's end: Focus, which most windows are given as they
@@ -1830,6 +1877,14 @@ impl DataDeviceHandler for Wm {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.data_device_state
     }
+
+    // With Ctrl held a drag copies where both its ends can: The window it is
+    // over is not told of the keys, which stay with the one it came from.
+    fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
+        let ctrl = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().ctrl);
+        let copies = ctrl && available.contains(DndAction::Copy);
+        default_action_chooser(available, if copies { DndAction::Copy } else { preferred })
+    }
 }
 
 // The PRIMARY selection, what is selected and the middle button pastes:
@@ -1877,6 +1932,7 @@ impl WaylandDndGrabHandler for Wm {
             source.cancel();
             return;
         };
+        self.carrying = true;
         self.drag_icon = icon.map(|surface| DragIcon { surface, offset: Point::default() });
         pointer.set_grab(self, DnDGrab::new_pointer(&dh, start, source, seat), serial, GrabFocus::Keep);
     }
@@ -1885,11 +1941,13 @@ impl WaylandDndGrabHandler for Wm {
 // A drag over, dropped or let go: Its icon leaves the screen.
 impl DndGrabHandler for Wm {
     fn dropped(&mut self, _target: Option<DndTarget<'_, Self>>, _validated: bool, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.carrying = false;
         self.drag_icon = None;
         self.queue_redraw();
     }
 
     fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.carrying = false;
         self.drag_icon = None;
         self.queue_redraw();
     }

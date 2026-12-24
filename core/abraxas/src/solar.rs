@@ -1,8 +1,10 @@
 //! NOAA sun position and sunrise/sunset calculations.
 //!
 //! Port of the C23 NOAA solar equations.
-//! Julian day -> Julian century -> geometric mean longitude/anomaly ->
-//! equation of center -> apparent longitude -> declination -> hour angle.
+//! Julian century -> geometric mean longitude/anomaly -> equation of center
+//! -> apparent longitude -> declination -> hour angle.
+//! Every time is in seconds since the epoch, and a day is the sun's own, from
+//! one midnight of it to the next: No clock's zone or change comes into it.
 
 use std::f64::consts::PI;
 
@@ -25,42 +27,15 @@ pub struct SunTimes {
     pub sunset: i64,
 }
 
-/// Timezone offset in hours from UTC
-fn get_tz_offset_hours() -> f64 {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let t = unsafe { libc::time(std::ptr::null_mut()) };
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    tm.tm_gmtoff as f64 / 3600.0
-}
-
-/// Julian Day from broken-down time
-fn julian_day(year: i32, month: i32, day: i32, hour_frac: f64) -> f64 {
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 12)
-    } else {
-        (year, month)
-    };
-
-    let a = y / 100;
-    let b = 2 - a + a / 4;
-
-    let jd = (365.25 * (y + 4716) as f64) as i32 as f64
-        + (30.6001 * (m + 1) as f64) as i32 as f64
-        + day as f64
-        + b as f64
-        - 1524.5;
-    jd + hour_frac / 24.0
+/// Julian century at a time, the epoch's Julian day being 2440587.5
+fn julian_century(when: f64) -> f64 {
+    (when / 86400.0 + 2440587.5 - 2451545.0) / 36525.0
 }
 
 /// Shared NOAA solar parameters from Julian century
-#[allow(dead_code)]
 struct SolarParams {
-    l0: f64,          // geometric mean longitude (deg)
-    m: f64,           // geometric mean anomaly (deg)
-    e: f64,           // eccentricity of orbit
     sun_declin: f64,  // solar declination (deg)
     eq_time: f64,     // equation of time (minutes)
-    obliq_corr: f64,  // corrected obliquity (deg)
 }
 
 fn compute_solar_params(jc: f64) -> SolarParams {
@@ -100,38 +75,18 @@ fn compute_solar_params(jc: f64) -> SolarParams {
                 - 1.25 * e * e * (2.0 * m_rad).sin(),
         );
 
-    SolarParams {
-        l0,
-        m,
-        e,
-        sun_declin,
-        eq_time,
-        obliq_corr,
-    }
+    SolarParams { sun_declin, eq_time }
+}
+
+/// Minutes of true solar time from the sun's nearest noon, -720 to 720
+fn from_noon(when: f64, lon: f64, eq_time: f64) -> f64 {
+    (when / 60.0 + eq_time + 4.0 * lon).rem_euclid(1440.0) - 720.0
 }
 
 /// Calculate sun position (elevation angle) at a given time and location
 pub fn position(when: i64, lat: f64, lon: f64) -> SunPosition {
-    let mut lt: libc::tm = unsafe { std::mem::zeroed() };
-    let t = when;
-    unsafe { libc::localtime_r(&t, &mut lt) };
-
-    let hour_frac = lt.tm_hour as f64 + lt.tm_min as f64 / 60.0 + lt.tm_sec as f64 / 3600.0;
-    let jd = julian_day(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, hour_frac);
-    let jc = (jd - 2451545.0) / 36525.0;
-
-    let sp = compute_solar_params(jc);
-
-    // True solar time
-    let tz_offset = get_tz_offset_hours();
-    let time_offset = sp.eq_time + 4.0 * lon - 60.0 * tz_offset;
-    let tst = lt.tm_hour as f64 * 60.0 + lt.tm_min as f64 + lt.tm_sec as f64 / 60.0 + time_offset;
-
-    // Hour angle
-    let mut hour_angle = tst / 4.0 - 180.0;
-    if hour_angle < -180.0 {
-        hour_angle += 360.0;
-    }
+    let sp = compute_solar_params(julian_century(when as f64));
+    let hour_angle = from_noon(when as f64, lon, sp.eq_time) / 4.0;
 
     // Zenith and elevation
     let lat_rad = deg2rad(lat);
@@ -149,17 +104,14 @@ pub fn position(when: i64, lat: f64, lon: f64) -> SunPosition {
     }
 }
 
-/// Calculate sunrise and sunset times for a given day and location
-pub fn sunrise_sunset(when: i64, lat: f64, lon: f64) -> Option<SunTimes> {
-    let mut lt: libc::tm = unsafe { std::mem::zeroed() };
-    let t = when;
-    unsafe { libc::localtime_r(&t, &mut lt) };
-
-    // Use noon of the given day
-    let jd = julian_day(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, 12.0);
-    let jc = (jd - 2451545.0) / 36525.0;
-
-    let sp = compute_solar_params(jc);
+/// The sun's noon nearest `when`, and the cosine of the hour angle it rises
+/// and sets at that day: Below -1 where it stays up, above 1 where it stays
+/// down
+fn day(when: i64, lat: f64, lon: f64) -> (f64, f64) {
+    let noon_near = |t: f64| t - 60.0 * from_noon(t, lon, compute_solar_params(julian_century(t)).eq_time);
+    // Again from there: The equation of time moves by half a minute a day.
+    let noon = noon_near(noon_near(when as f64));
+    let sp = compute_solar_params(julian_century(noon));
 
     // Hour angle for sunrise/sunset (zenith 90.833 degrees)
     let zenith = 90.833_f64;
@@ -168,28 +120,25 @@ pub fn sunrise_sunset(when: i64, lat: f64, lon: f64) -> Option<SunTimes> {
 
     let cos_ha =
         deg2rad(zenith).cos() / (lat_rad.cos() * declin_rad.cos()) - lat_rad.tan() * declin_rad.tan();
+    (noon, cos_ha)
+}
 
-    // Polar region check
-    if cos_ha < -1.0 || cos_ha > 1.0 {
+/// Calculate the sunrise and sunset around the noon nearest `when` at a given
+/// location: None where the sun stays up or down that day
+pub fn sunrise_sunset(when: i64, lat: f64, lon: f64) -> Option<SunTimes> {
+    let (noon, cos_ha) = day(when, lat, lon);
+    if cos_ha.abs() > 1.0 {
         return None;
     }
-
-    let ha = rad2deg(cos_ha.acos());
-    let tz_offset = get_tz_offset_hours();
-
-    let sunrise_min = 720.0 - 4.0 * (lon + ha) - sp.eq_time + tz_offset * 60.0;
-    let sunset_min = 720.0 - 4.0 * (lon - ha) - sp.eq_time + tz_offset * 60.0;
-
-    // Base midnight of the given day
-    let mut base: libc::tm = unsafe { std::mem::zeroed() };
-    base.tm_year = lt.tm_year;
-    base.tm_mon = lt.tm_mon;
-    base.tm_mday = lt.tm_mday;
-    base.tm_isdst = -1;
-    let midnight = unsafe { libc::mktime(&mut base) } as i64;
+    let half_day = 240.0 * rad2deg(cos_ha.acos());
 
     Some(SunTimes {
-        sunrise: midnight + (sunrise_min * 60.0) as i64,
-        sunset: midnight + (sunset_min * 60.0) as i64,
+        sunrise: (noon - half_day) as i64,
+        sunset: (noon + half_day) as i64,
     })
+}
+
+/// Whether the sun stays up all through the day around the noon nearest `when`
+pub fn stays_up(when: i64, lat: f64, lon: f64) -> bool {
+    day(when, lat, lon).1 < -1.0
 }

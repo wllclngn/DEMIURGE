@@ -4,7 +4,8 @@ DEMIURGE's installer. It builds DEMIURGE and installs its binaries into one
 directory:
 
     /usr/local/lib/demiurge/bin/  demiurge, gordian_knot, abraxas,
-                                  cherrypie, medusa, gnosis
+                                  cherrypie, medusa, gnosis,
+                                  demiurge-settings
 
 What is installed lives in manifest.py beside this file, which the PKGBUILD
 reads too: The binaries, the session entry and what pacman must have put on
@@ -21,9 +22,6 @@ cherrypie units and greetd's config.
 
 Login is greetd, its greeter gordian_knot --login inside cage; --tty leaves
 login on the TTY.
-
-An install or an update over v0.9.0's, in /usr/local/lib/demiurge/wayland/bin,
-moves it here, the old directory a link to this one until the next boot.
 
 Running from an Arch install (arch-chroot), where everything is root and
 there is no user session yet:
@@ -110,7 +108,11 @@ TARGET_GID = os.getgid()
 
 USER_UNITS = TARGET_HOME / ".config/systemd/user"
 INSTALL_CONFIG_DIR = TARGET_HOME / ".config/demiurge"
-INSTALL_CONFIG = INSTALL_CONFIG_DIR / "config.toml"
+INSTALL_CONFIG = INSTALL_CONFIG_DIR / "settings.toml"
+# v0.10.0's name for it. The compositor renames one as it next starts, and
+# cherrypie and ABRAXAS carry their own as they do: No file is moved here,
+# under a session that may be running on it.
+OLD_CONFIG = INSTALL_CONFIG_DIR / "config.toml"
 
 # True when we hold root directly (arch-chroot, or a `sudo` invocation).
 # Privileged writes then skip sudo, and user-owned files get chowned to
@@ -124,7 +126,7 @@ def resolve_target(name: str | None) -> bool:
     resolved, which as root is fatal -- installing a user unit into
     /root is never what was meant."""
     global TARGET_USER, TARGET_HOME, TARGET_UID, TARGET_GID
-    global USER_UNITS, INSTALL_CONFIG_DIR, INSTALL_CONFIG
+    global USER_UNITS, INSTALL_CONFIG_DIR, INSTALL_CONFIG, OLD_CONFIG
 
     candidate = name or os.environ.get("SUDO_USER") or os.environ.get("USER")
     try:
@@ -145,7 +147,8 @@ def resolve_target(name: str | None) -> bool:
 
     USER_UNITS = TARGET_HOME / ".config/systemd/user"
     INSTALL_CONFIG_DIR = TARGET_HOME / ".config/demiurge"
-    INSTALL_CONFIG = INSTALL_CONFIG_DIR / "config.toml"
+    INSTALL_CONFIG = INSTALL_CONFIG_DIR / "settings.toml"
+    OLD_CONFIG = INSTALL_CONFIG_DIR / "config.toml"
     return True
 
 
@@ -448,17 +451,9 @@ def load_manifest() -> Manifest:
 
 MANIFEST = load_manifest()
 
-# What v0.9.0 installed: A directory a stack, PREFIX/wayland/bin for the one
-# there is, its compositor demiurge-wl-tty, and ABRAXAS and cherrypie as
-# instances of unit templates (abraxas@wayland.service) under
-# demiurge-wayland.target.
-OLD_BIN_DIR = PREFIX / "wayland" / "bin"
-OLD_WM = "demiurge-wl-tty"
-OLD_TARGET = "demiurge-wayland.target"
-
 
 def is_installed(manifest: Manifest) -> bool:
-    return manifest.installed(manifest.wm).exists() or (OLD_BIN_DIR / OLD_WM).exists()
+    return manifest.installed(manifest.wm).exists()
 
 
 # Programs whose presence on disk isn't proof they work. /usr/bin/cargo
@@ -562,6 +557,12 @@ def preflight_deps(manifest: Manifest, greetd: bool) -> bool:
 
 # CONFIG VALIDATION
 
+def user_config() -> Path:
+    """The user's config where it lies: settings.toml, or v0.10.0's
+    config.toml where that is the one there."""
+    return OLD_CONFIG if OLD_CONFIG.exists() and not INSTALL_CONFIG.exists() else INSTALL_CONFIG
+
+
 def validate_config(binary: Path, config_path: Path) -> bool:
     """Validate the user's config against the freshly-built schema.
     Used at install time to catch a stale config that would otherwise
@@ -570,11 +571,11 @@ def validate_config(binary: Path, config_path: Path) -> bool:
     gordian_knot takes `--check-config` and loads demiurge_core's schema,
     and it always builds.
 
-    Note: gordian_knot reads $HOME/.config/demiurge/config.toml
-    directly and takes no path argument, so `config_path` is steered by
-    handing the child a $HOME whose config dir is the one we mean --
-    which is also what makes this work when we're root installing for
-    somebody else."""
+    Note: gordian_knot reads the config in $HOME/.config/demiurge
+    directly, by either of its names, and takes no path argument, so
+    `config_path` is steered by handing the child a $HOME whose config
+    dir is the one we mean -- which is also what makes this work when
+    we're root installing for somebody else."""
     if not binary.exists():
         # Binary not available yet (build hasn't run). Skip.
         return True
@@ -662,29 +663,30 @@ def install_config(manifest: Manifest, source_dir: Path, args) -> bool:
         log_error(f"Failed to create {INSTALL_CONFIG_DIR}: {e}")
         return False
 
-    if not INSTALL_CONFIG.exists():
+    config = user_config()
+    if not config.exists():
         if source_config.exists():
-            log_info(f"Writing default config: {INSTALL_CONFIG}")
-            shutil.copy2(source_config, INSTALL_CONFIG)
-            chown_to_target(INSTALL_CONFIG)
+            log_info(f"Writing default config: {config}")
+            shutil.copy2(source_config, config)
+            chown_to_target(config)
         else:
             log_warn("config.default.toml not found in source")
         return True
 
     # A bad config would kill the session at login.
-    if validate_config(manifest.built("gordian_knot"), INSTALL_CONFIG):
-        log_info(f"Config preserved: {INSTALL_CONFIG}")
+    if validate_config(manifest.built("gordian_knot"), config):
+        log_info(f"Config preserved: {config}")
         return True
-    log_warn(f"Existing config fails validation: {INSTALL_CONFIG}")
+    log_warn(f"Existing config fails validation: {config}")
     if should_replace_config(args):
-        backup = INSTALL_CONFIG.with_suffix(".toml.bak")
+        backup = config.with_suffix(".toml.bak")
         log_info(f"Backing up to {backup}")
-        shutil.copy2(INSTALL_CONFIG, backup)
+        shutil.copy2(config, backup)
         chown_to_target(backup)
         if source_config.exists():
-            log_info(f"Writing fresh default config: {INSTALL_CONFIG}")
-            shutil.copy2(source_config, INSTALL_CONFIG)
-            chown_to_target(INSTALL_CONFIG)
+            log_info(f"Writing fresh default config: {config}")
+            shutil.copy2(source_config, config)
+            chown_to_target(config)
         else:
             log_warn("config.default.toml not found in source; not replaced")
     else:
@@ -711,80 +713,22 @@ def install_binaries(manifest: Manifest) -> bool:
     return True
 
 
-def link_entry_points(manifest: Manifest) -> bool:
-    """/usr/local/bin links into the binaries' directory: The compositor,
-    for starting it by hand, and any name an older install left there, as a
-    file or as a link into v0.9.0's directory, so a session still running
-    the old binaries finds its locker and tools until it is restarted.
-    v0.9.0's link to its compositor goes."""
-    def into_old(link: Path) -> bool:
-        return link.is_symlink() and Path(os.readlink(link)).parent == OLD_BIN_DIR
-
-    names = [manifest.wm] + [n for n in manifest.binaries if n != manifest.wm and (
-        (BIN_LINKS / n).is_file() and not (BIN_LINKS / n).is_symlink() or into_old(BIN_LINKS / n))]
-    for name in names:
-        target = manifest.installed(name)
-        if not target.exists():
-            continue
-        log_info(f"Linking {BIN_LINKS / name} -> {target}")
-        if run_cmd_sudo(["ln", "-sfn", str(target), str(BIN_LINKS / name)]) != 0:
-            log_error(f"Failed to link {BIN_LINKS / name}")
-            return False
-    if into_old(BIN_LINKS / OLD_WM):
-        log_info(f"Removing {BIN_LINKS / OLD_WM}")
-        run_cmd_sudo(["rm", "-f", str(BIN_LINKS / OLD_WM)])
+def link_entry_point(manifest: Manifest) -> bool:
+    """/usr/local/bin's link to the compositor, for starting it by hand."""
+    link, target = BIN_LINKS / manifest.wm, manifest.installed(manifest.wm)
+    log_info(f"Linking {link} -> {target}")
+    if run_cmd_sudo(["ln", "-sfn", str(target), str(link)]) != 0:
+        log_error(f"Failed to link {link}")
+        return False
     return True
 
 
-def boot_time() -> float:
-    """When this boot began, in seconds since the epoch."""
-    for line in Path("/proc/stat").read_text().splitlines():
-        if line.startswith("btime "):
-            return float(line.split()[1])
-    return 0.0
-
-
-def repoint_greetd() -> bool:
-    """greetd's config, where it names v0.9.0's directory, naming the
-    binaries' own, the rest of it as it was. greetd reads it as it next
-    starts."""
-    try:
-        text = INSTALL_GREETD_CONFIG.read_text()
-    except OSError:
-        return True
-    if f"{OLD_BIN_DIR}/" not in text:
-        return True
-    log_info(f"Pointing {INSTALL_GREETD_CONFIG} at {BIN_DIR}")
-    return atomic_write_root_file(INSTALL_GREETD_CONFIG, text.replace(f"{OLD_BIN_DIR}/", f"{BIN_DIR}/"), "0644")
-
-
-def retire_old_layout() -> bool:
-    """v0.9.0's directory, moved: A link to the binaries' own until the next
-    boot, since what started from it looks there until it ends. The running
-    session keeps it first on its children's PATH, for the lock and its
-    tools, and greetd, which reads its config only as it starts, starts its
-    greeter from it. The first install or update after a boot takes it
-    away."""
-    if not repoint_greetd():
-        log_error(f"Failed to point {INSTALL_GREETD_CONFIG} at {BIN_DIR}")
-        return False
-    if OLD_BIN_DIR.is_symlink():
-        if OLD_BIN_DIR.lstat().st_mtime < boot_time():
-            log_info(f"Removing {OLD_BIN_DIR.parent}: Nothing started before this boot is left to look there")
-            if run_cmd_sudo(["rm", "-rf", str(OLD_BIN_DIR.parent)]) != 0:
-                log_warn(f"Failed to remove {OLD_BIN_DIR.parent}")
-        return True
-    if not OLD_BIN_DIR.is_dir():
-        return True
-    log_info(f"Linking {OLD_BIN_DIR} to {BIN_DIR} until the next boot, for what started from it")
-    moved = OLD_BIN_DIR.with_name("bin.old")
-    run_cmd_sudo(["rm", "-rf", str(moved)])
-    if (run_cmd_sudo(["mv", "-T", str(OLD_BIN_DIR), str(moved)]) != 0
-            or run_cmd_sudo(["ln", "-s", "../bin", str(OLD_BIN_DIR)]) != 0):
-        log_error(f"Failed to link {OLD_BIN_DIR} to {BIN_DIR}")
-        return False
-    run_cmd_sudo(["rm", "-rf", str(moved)])
-    return True
+def refresh_openers(entries: Path) -> None:
+    """The cache GIO's programs find the opener of a type in, made again
+    where desktop-file-utils is there to make it: pacman's hook does it for
+    a package's entries and for no others."""
+    if shutil.which("update-desktop-database") and run_cmd_sudo(["update-desktop-database", "-q", str(entries)]) != 0:
+        log_warn(f"The openers in {entries} were not read again")
 
 
 def install_session(manifest: Manifest, source_dir: Path) -> bool:
@@ -798,20 +742,8 @@ def install_session(manifest: Manifest, source_dir: Path) -> bool:
     if not atomic_write_root_file(manifest.gnosis_desktop, manifest.gnosis_desktop_content, "0644"):
         log_error("Failed to install GNOSIS's entry")
         return False
+    refresh_openers(manifest.gnosis_desktop.parent)
 
-    # demiurge.target, where v0.9.0 had demiurge-wayland.target, wanting
-    # ABRAXAS's and cherrypie's instances, and an install before it
-    # demiurge-session.target.
-    for old in (OLD_TARGET, "demiurge-session.target"):
-        if (USER_UNITS / old).exists():
-            log_info(f"Retiring {old} for {TARGET}")
-            (USER_UNITS / old).unlink()
-    old_wants = USER_UNITS / f"{OLD_TARGET}.wants"
-    for name in ("abraxas", "cherrypie"):
-        if (old_wants / f"{name}@wayland.service").is_symlink():
-            (old_wants / f"{name}@wayland.service").unlink()
-    if old_wants.is_dir() and not any(old_wants.iterdir()):
-        old_wants.rmdir()
     log_info(f"Installing {USER_UNITS / TARGET}")
     if not atomic_write_user_file(USER_UNITS / TARGET,
                                   (source_dir / "contrib" / "systemd" / TARGET).read_text()):
@@ -836,35 +768,15 @@ def wants_link(unit: str) -> Path:
 
 
 def install_units(source_dir: Path) -> bool:
-    """ABRAXAS's and cherrypie's units, enabled under the session's target,
-    and what older installs left retired: v0.9.0's template instances and,
-    before them, a binary each in ~/.local/bin, and ABRAXAS's ZIP database
-    and weather cache, which it no longer reads. One this replaces while it
-    ran is started at once, so the screen keeps its temperature until the
-    next login."""
+    """ABRAXAS's and cherrypie's units, enabled under the session's target.
+    One this replaces while it ran is started at once, so the screen keeps
+    its temperature until the next login."""
     replace_now = False
-    for name in ("abraxas", "cherrypie"):
-        template, instance = USER_UNITS / f"{name}@.service", f"{name}@wayland.service"
-        if template.exists():
-            replace_now |= unit_active(instance)
-            log_info(f"Retiring {instance} for {name}.service")
-            systemctl_user("disable", "--now", instance)
-            template.unlink()
-        old = TARGET_HOME / ".local" / "bin" / name
-        if old.exists():
-            log_info(f"Removing {old}")
-            old.unlink()
-    for old in ("us_zipcodes.bin", "weather_cache.json"):
-        path = TARGET_HOME / ".config" / "abraxas" / old
-        if path.exists():
-            log_info(f"Removing {path}")
-            path.unlink()
-
     for name in ("abraxas", "cherrypie"):
         unit = USER_UNITS / f"{name}.service"
         content = (source_dir / "contrib" / "systemd" / unit.name).read_text()
-        # One of this name that differs, an install's before v0.9.0 or this
-        # one's before it changed: The links its [Install] made go with it.
+        # One of this name that differs is this one's before it changed: The
+        # links its [Install] made go with it.
         if unit.exists() and unit.read_text() != content:
             replace_now |= unit_active(unit.name)
             systemctl_user("disable", unit.name)
@@ -950,7 +862,7 @@ def install_greetd(manifest: Manifest, source_dir: Path) -> bool:
         return True
 
     log_info("The session greetd starts on login comes from")
-    log_info(f"[gordian_knot].session_cmd in {INSTALL_CONFIG}")
+    log_info(f"[gordian_knot].session_cmd in {user_config()}")
     return True
 
 
@@ -986,8 +898,7 @@ def cmd_install(manifest: Manifest, args, source_dir: Path) -> bool:
         lambda: build(manifest, source_dir, args),
         lambda: install_config(manifest, source_dir, args),
         lambda: install_binaries(manifest),
-        lambda: link_entry_points(manifest),
-        retire_old_layout,
+        lambda: link_entry_point(manifest),
         lambda: install_session(manifest, source_dir),
         install_pam,
     )
@@ -1005,7 +916,7 @@ def cmd_install(manifest: Manifest, args, source_dir: Path) -> bool:
     print()
     log_info(f"DEMIURGE installed in {BIN_DIR}")
     log_info(f"Session:  {manifest.desktop}")
-    log_info(f"Config:   {INSTALL_CONFIG}")
+    log_info(f"Config:   {user_config()}")
     log_info(f"Target:   {USER_UNITS / TARGET}")
     if not (units_ok and greetd_ok):
         log_warn("Some steps failed; see the PHASE logs above for details.")
@@ -1017,17 +928,13 @@ def cmd_install(manifest: Manifest, args, source_dir: Path) -> bool:
 
 
 def cmd_update(manifest: Manifest, args, source_dir: Path) -> bool:
-    """Rebuilt and reinstalled where the source changed, and v0.9.0's install
-    moved whatever changed; installed whole where DEMIURGE is not
-    installed."""
+    """Rebuilt and reinstalled where the source changed, and installed whole
+    where DEMIURGE is not installed."""
     if not is_installed(manifest):
         log_info("DEMIURGE is not installed -- running a full install")
         return cmd_install(manifest, args, source_dir)
     log_info("Checking for updates")
-    wm = manifest.installed(manifest.wm)
-    if not wm.exists():
-        log_info(f"DEMIURGE is installed in {OLD_BIN_DIR}; moving it to {BIN_DIR}")
-    installed_mtime = wm.stat().st_mtime if wm.exists() else 0.0
+    installed_mtime = manifest.installed(manifest.wm).stat().st_mtime
     # A montauk fetched before is brought up to date first, so that what
     # changed in its sublimation is seen here.
     montauk = None if args.skip_build else ensure_montauk(source_dir)
@@ -1038,14 +945,13 @@ def cmd_update(manifest: Manifest, args, source_dir: Path) -> bool:
                     if f.stat().st_mtime > installed_mtime), None)
     if changed is None and not args.skip_build:
         log_info("Already up to date")
-        return retire_old_layout()
-    if changed is not None and wm.exists():
+        return True
+    if changed is not None:
         log_info(f"Source updated: {changed.relative_to(source_dir) if changed.is_relative_to(source_dir) else changed}")
     steps = (
         lambda: build(manifest, source_dir, args),
         lambda: install_binaries(manifest),
-        lambda: link_entry_points(manifest),
-        retire_old_layout,
+        lambda: link_entry_point(manifest),
         lambda: install_session(manifest, source_dir),
         install_pam,
         lambda: install_units(source_dir),
@@ -1056,11 +962,12 @@ def cmd_update(manifest: Manifest, args, source_dir: Path) -> bool:
     # An update is exactly when the schema moves out from under a config
     # that was fine yesterday, and the symptom is a session that dies at
     # the next login.
-    if INSTALL_CONFIG.exists():
-        if validate_config(manifest.built("gordian_knot"), INSTALL_CONFIG):
-            log_info(f"Config still valid: {INSTALL_CONFIG}")
+    config = user_config()
+    if config.exists():
+        if validate_config(manifest.built("gordian_knot"), config):
+            log_info(f"Config still valid: {config}")
         else:
-            log_warn(f"Config fails validation against the new build: {INSTALL_CONFIG}")
+            log_warn(f"Config fails validation against the new build: {config}")
             log_warn("Fix it before logging out, or the session won't start.")
 
     log_info("Update complete")
@@ -1071,24 +978,21 @@ def cmd_update(manifest: Manifest, args, source_dir: Path) -> bool:
 def cmd_uninstall(manifest: Manifest, args, source_dir: Path) -> bool:
     log_info("Uninstalling DEMIURGE")
 
-    # This install's units, and v0.9.0's instances where it was never moved.
     for name in ("abraxas", "cherrypie"):
-        for unit in (f"{name}.service", f"{name}@wayland.service"):
-            systemctl_user("disable", "--now", unit)
+        systemctl_user("disable", "--now", f"{name}.service")
 
     removed = False
     for link in BIN_LINKS.iterdir() if BIN_LINKS.exists() else []:
-        if link.is_symlink() and Path(os.readlink(link)).parent in (BIN_DIR, OLD_BIN_DIR):
+        if link.is_symlink() and Path(os.readlink(link)).parent == BIN_DIR:
             log_info(f"Removing {link}")
             removed |= run_cmd_sudo(["rm", "-f", str(link)]) == 0
-    for path in (manifest.desktop, manifest.gnosis_desktop, BIN_DIR, OLD_BIN_DIR.parent):
+    for path in (manifest.desktop, manifest.gnosis_desktop, BIN_DIR):
         if path.exists():
             log_info(f"Removing {path}")
             removed |= run_cmd_sudo(["rm", "-rf", str(path)]) == 0
-    user_files = [USER_UNITS / unit for unit in (TARGET, "abraxas.service", "cherrypie.service",
-                                                 OLD_TARGET, "abraxas@.service", "cherrypie@.service")]
+    refresh_openers(manifest.gnosis_desktop.parent)
+    user_files = [USER_UNITS / unit for unit in (TARGET, "abraxas.service", "cherrypie.service")]
     user_files += [wants_link(f"{name}.service") for name in ("abraxas", "cherrypie")]
-    user_files += [USER_UNITS / f"{OLD_TARGET}.wants" / f"{name}@wayland.service" for name in ("abraxas", "cherrypie")]
     if INSTALL_GK_PAM.exists():
         log_info(f"Removing {INSTALL_GK_PAM}")
         removed |= run_cmd_sudo(["rm", "-f", str(INSTALL_GK_PAM)]) == 0
@@ -1099,10 +1003,9 @@ def cmd_uninstall(manifest: Manifest, args, source_dir: Path) -> bool:
             log_info(f"Removing {f}")
             f.unlink()
             removed = True
-    for target in (TARGET, OLD_TARGET):
-        wants = USER_UNITS / f"{target}.wants"
-        if wants.is_dir() and not any(wants.iterdir()):
-            wants.rmdir()
+    wants = USER_UNITS / f"{TARGET}.wants"
+    if wants.is_dir() and not any(wants.iterdir()):
+        wants.rmdir()
     systemctl_user("daemon-reload")
     retire_greetd()
 
@@ -1129,8 +1032,6 @@ def cmd_status(manifest: Manifest, args, source_dir: Path) -> bool:
             if name == "gordian_knot":
                 state += f", mode {oct(path.stat().st_mode)[-4:]} (setuid-root expected: 4755)"
         print(f"    {name:<16} {state}")
-    if OLD_BIN_DIR.is_dir() and not OLD_BIN_DIR.is_symlink():
-        print(f"    v0.9.0's install in {OLD_BIN_DIR}: ./install.py update moves it")
     print(f"    session          {'installed' if manifest.desktop.exists() else 'NOT INSTALLED'}: {manifest.desktop}")
     print(f"    gnosis entry     {'installed' if manifest.gnosis_desktop.exists() else 'NOT INSTALLED'}: {manifest.gnosis_desktop}")
     print(f"    target           {'installed' if (USER_UNITS / TARGET).exists() else 'NOT INSTALLED'}: {TARGET}")
@@ -1139,7 +1040,8 @@ def cmd_status(manifest: Manifest, args, source_dir: Path) -> bool:
         print(f"    {unit:<25} {'enabled' if wants_link(unit).is_symlink() else 'not enabled'}")
     print()
 
-    print(f"  Config:      {INSTALL_CONFIG} ({'exists' if INSTALL_CONFIG.exists() else 'NOT FOUND'})")
+    config = user_config()
+    print(f"  Config:      {config} ({'exists' if config.exists() else 'NOT FOUND'})")
     print(f"  PAM stack:   {INSTALL_GK_PAM} ({'installed' if INSTALL_GK_PAM.exists() else 'NOT INSTALLED'})")
     enabled = run_cmd_capture(["systemctl", "is-enabled", "--quiet", "greetd.service"])[0] == 0
     print(f"  greetd:      {INSTALL_GREETD_CONFIG} "

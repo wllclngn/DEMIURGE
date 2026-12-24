@@ -1,5 +1,6 @@
 // GNOSIS's command line:
-//   gnosis [dir]    open at <dir> (default: $HOME, or cwd if HOME unset)
+//   gnosis [path]   open at <path>, a file's shown in its folder (default:
+//                   $HOME, or cwd if HOME unset)
 //   gnosis -h       help
 
 use std::path::PathBuf;
@@ -7,20 +8,21 @@ use std::process::ExitCode;
 
 use demiurge_core::config::{self, Config};
 
-/// The config and the directory to open, or the code to exit with at once
+/// The config and the path to open at, or the code to exit with at once
 /// (after the help).
 pub fn parse() -> Result<(Config, PathBuf), ExitCode> {
     let mut start: Option<PathBuf> = None;
-    for a in std::env::args().skip(1) {
-        match a.as_str() {
-            "-h" | "--help" => {
+    for a in std::env::args_os().skip(1) {
+        match a.to_str() {
+            Some("-h" | "--help") => {
                 print_help();
                 return Err(ExitCode::SUCCESS);
             }
-            other => start = Some(PathBuf::from(other)),
+            _ => start = Some(PathBuf::from(a)),
         }
     }
-    let start = start.unwrap_or_else(default_dir);
+    // From the top, so that the folder a path given is in has a name too.
+    let start = start.map_or_else(default_dir, |path| std::path::absolute(&path).unwrap_or(path));
     let cfg = config::Paths::init()
         .and_then(|p| config::load(&p))
         .unwrap_or_default();
@@ -48,13 +50,14 @@ fn print_help() {
     println!(
         "GNOSIS -- DEMIURGE file manager\n\
          \n\
-         usage: gnosis [dir] [-h]\n\
+         usage: gnosis [path] [-h]\n\
          \n\
          Up/Down PgUp/PgDn Home/End  move the cursor and select its row; with\n\
          \x20                           Shift through it, with Ctrl the cursor alone\n\
          Ctrl+Space                  the cursor's row in or out of what is selected\n\
          what a name begins with     to the first name that begins so\n\
-         Enter                       into a folder; a file goes to the opener\n\
+         Enter                       into a folder; an archive is extracted beside\n\
+         \x20                           itself, any other file goes to the opener\n\
          Backspace / Alt+Left/Right  back / back / forward\n\
          Alt+Up                      to the parent\n\
          Ctrl+L, Alt+D or F4         type a path in the address\n\
@@ -70,7 +73,8 @@ fn print_help() {
          Ctrl+W                      close\n\
          \n\
          A press selects a row, a second opens it, and the right button\n\
-         hangs a menu. [gnosis] in the config: show_hidden, opener, places,\n\
-         columns."
+         hangs a menu, an archive's with Extract in it. Opened at a file,\n\
+         GNOSIS shows its folder with the file selected. [gnosis] in the\n\
+         config: show_hidden, opener, places, columns."
     );
 }

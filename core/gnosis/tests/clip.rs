@@ -2,6 +2,8 @@
 // each type, and what it reads of another file manager's or another
 // program's.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use gnosis::clip::{self, GNOME, TEXT, URI_LIST};
@@ -35,6 +37,11 @@ fn another_programs_clip_is_read_back_to_its_files() {
     }
     let offered = clip::offer(&files, true, URI_LIST).unwrap();
     assert_eq!(clip::read(URI_LIST, &offered), Some((files.clone(), false)), "a uri-list says nothing of a cut");
+
+    // A name that is no text is the same file's when it comes back.
+    let odd = vec![PathBuf::from(OsStr::from_bytes(b"/tmp/\xff\xe9.txt"))];
+    let offered = clip::offer(&odd, false, URI_LIST).unwrap();
+    assert_eq!(clip::read(URI_LIST, &offered), Some((odd, false)));
 
     let foreign = b"# from elsewhere\r\nfile://localhost/tmp/x%20y\r\n\r\nhttps://example.org/z\r\nfile:///tmp/q\r\n";
     assert_eq!(clip::read(URI_LIST, foreign), Some((paths(&["/tmp/x y", "/tmp/q"]), false)));

@@ -1,11 +1,13 @@
 //! Sigmoid transition math.
 //!
-//! Dusk is canonical: day -> night over DUSK_DURATION centered on sunset.
-//! Dawn is its inverse: night -> day over DAWN_DURATION centered on sunrise.
+//! Dusk is canonical: day -> night over DUSK_DURATION, centered DUSK_OFFSET
+//! before sunset. Dawn is its inverse: night -> day over DAWN_DURATION,
+//! centered DAWN_OFFSET after sunrise.
 //! Manual overrides use the same sigmoid over [0, duration].
 
 use crate::{DAWN_DURATION, DAWN_OFFSET, DUSK_DURATION, DUSK_OFFSET, SIGMOID_STEEPNESS, TEMP_DAY, TEMP_NIGHT};
 use crate::solar;
+use std::cmp::Ordering;
 
 const SECONDS_PER_DAY: i64 = 86400;
 
@@ -52,6 +54,16 @@ pub fn calculate_solar_temp(minutes_from_sunrise: f64, minutes_to_sunset: f64) -
     night_temp
 }
 
+/// The temperature of the sun's schedule at `now`. On a day the sun neither
+/// rises nor sets, it is day throughout or night throughout.
+pub fn solar_temperature(now: i64, lat: f64, lon: f64) -> i32 {
+    match solar::sunrise_sunset(now, lat, lon) {
+        Some(st) => calculate_solar_temp((now - st.sunrise) as f64 / 60.0, (st.sunset - now) as f64 / 60.0),
+        None if solar::stays_up(now, lat, lon) => TEMP_DAY,
+        None => TEMP_NIGHT,
+    }
+}
+
 pub fn calculate_manual_temp(
     start_temp: i32,
     target_temp: i32,
@@ -75,36 +87,38 @@ pub fn calculate_manual_temp(
     (start_temp as f64 + (target_temp - start_temp) as f64 * factor) as i32
 }
 
-/// Earliest time the solar curve could plausibly cross the manual target.
-/// For darkening overrides (`darkened=true`), the next dusk window start.
-/// For brightening, the next dawn window start. Used to gate the catch-up
-/// check so the daemon doesn't recompute solar_temperature every tick during
-/// a multi-hour hold.
-pub fn next_solar_window_start(now: i64, lat: f64, lon: f64, darkened: bool) -> i64 {
-    let st = match solar::sunrise_sunset(now, lat, lon) {
-        Some(st) => st,
-        None => return now + SECONDS_PER_DAY, // polar fallback
-    };
-
-    let dawn_window_start = st.sunrise - ((DAWN_DURATION / 2.0 - DAWN_OFFSET) * 60.0) as i64;
-    let dusk_window_start = st.sunset - ((DUSK_DURATION / 2.0 + DUSK_OFFSET) * 60.0) as i64;
-
-    let want = if darkened { dusk_window_start } else { dawn_window_start };
-    if want > now {
-        return want;
-    }
-
-    // Today's window has passed -- use tomorrow's.
-    let tomorrow = now + SECONDS_PER_DAY;
-    match solar::sunrise_sunset(tomorrow, lat, lon) {
-        Some(st2) => {
-            if darkened {
-                st2.sunset - ((DUSK_DURATION / 2.0 + DUSK_OFFSET) * 60.0) as i64
-            } else {
-                st2.sunrise - ((DAWN_DURATION / 2.0 - DAWN_OFFSET) * 60.0) as i64
-            }
-        }
-        None => now + SECONDS_PER_DAY,
-    }
+/// What ends an override: The sun's schedule come back to its target, or past
+/// it, from the side the schedule was on when the override was asked for. One
+/// that was at the target then has to leave it first.
+pub struct Return {
+    target: i32,
+    side: Ordering,
+    // The next minute to look at, and whether one before it was the one.
+    next: i64,
+    come: bool,
 }
 
+impl Return {
+    /// For an override to `target` asked for at `issued_at`.
+    pub fn new(target: i32, issued_at: i64) -> Self {
+        Self { target, side: Ordering::Equal, next: issued_at, come: false }
+    }
+
+    /// Whether the schedule has come back by `now`: Followed minute by minute
+    /// from where it was last asked about, so that a dusk or a dawn no daemon
+    /// was awake for counts too.
+    pub fn by(&mut self, now: i64, lat: f64, lon: f64) -> bool {
+        // Two days hold a dusk and a dawn wherever there is one.
+        let mut at = self.next.max(now - 2 * SECONDS_PER_DAY);
+        while !self.come && at <= now {
+            let side = solar_temperature(at, lat, lon).cmp(&self.target);
+            if self.side == Ordering::Equal {
+                self.side = side;
+            }
+            self.come = side != self.side;
+            at += 60;
+        }
+        self.next = at;
+        self.come
+    }
+}

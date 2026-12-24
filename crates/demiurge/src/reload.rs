@@ -40,6 +40,15 @@ pub(crate) fn repeat(keyboard: &InputKeyboard) -> (i32, i32) {
     (or(keyboard.repeat_delay, 200), or(keyboard.repeat_rate, 25))
 }
 
+/// The same repeat for a held key the compositor takes itself (input.rs):
+/// The wait before its first repeat and between two, which is never under
+/// a millisecond whatever rate is asked for.
+pub(crate) fn held_repeat(keyboard: &InputKeyboard) -> (Duration, Duration) {
+    let (delay, rate) = repeat(keyboard);
+    let every = Duration::from_secs(1) / rate.max(1) as u32;
+    (Duration::from_millis(delay.max(0) as u64), every.max(Duration::from_millis(1)))
+}
+
 /// [input.keyboard]'s keymap: The layout, the variant and the options as
 /// xkbcommon takes them, each empty for its default.
 pub(crate) fn keymap(keyboard: &InputKeyboard) -> (String, String, String) {
@@ -131,7 +140,13 @@ impl Wm {
             return;
         };
         match config::load(&paths) {
-            Ok(cfg) => {
+            Ok(mut cfg) => {
+                // The bar shows the tags there are until their number is
+                // the config's, at the next start.
+                if cfg.general.tags.len() != self.num_tags {
+                    tracing::warn!(now = self.num_tags, config = cfg.general.tags.len(), "the number of tags changes at the next start");
+                    cfg.general.tags.clone_from(&self.tag_names);
+                }
                 self.apply_config(&cfg);
                 tracing::info!(path = %paths.config_file.display(), "config reloaded");
                 let taken = keymap(&cfg.input.keyboard) == self.keymap;
@@ -144,7 +159,8 @@ impl Wm {
         }
     }
 
-    /// `cfg` applied to the running compositor.
+    /// `cfg`, with as many tags as there are, applied to the running
+    /// compositor.
     pub fn apply_config(&mut self, cfg: &Config) {
         self.bindings = crate::keys::compile(&cfg.keybinds);
         self.session = cfg.session.clone();
@@ -162,11 +178,7 @@ impl Wm {
         self.master_ratio = cfg.general.master_ratio;
         self.alt_tab_preview = cfg.general.alt_tab_preview;
         self.monday_first = cfg.bar.monday_first();
-        if cfg.general.tags.len() == self.num_tags {
-            self.tag_names = cfg.general.tags.clone();
-        } else {
-            tracing::warn!(now = self.num_tags, config = cfg.general.tags.len(), "the number of tags changes at the next start");
-        }
+        self.tag_names.clone_from(&cfg.general.tags);
 
         self.cursor_auto_hide = auto_hide(cfg);
         self.cursor_hidden = false;
@@ -174,6 +186,7 @@ impl Wm {
         [self.idle_lock_after, self.idle_blank_after, self.idle_off_after] = idle(cfg);
         self.idle_recheck();
 
+        self.repeat = held_repeat(&cfg.input.keyboard);
         if let Some(keyboard) = self.seat.get_keyboard() {
             let (delay, rate) = repeat(&cfg.input.keyboard);
             keyboard.change_repeat_info(rate, delay);

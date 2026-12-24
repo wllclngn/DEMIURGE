@@ -19,13 +19,15 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::ops::Range;
 use std::os::fd::RawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use demiurge_core::wake::Wake;
 use demiurge_core::watch::Watch;
 
+use crate::archive;
 use crate::drives::{self, Drive, Drives};
 use crate::fs;
 use crate::keys;
@@ -35,7 +37,6 @@ use crate::places;
 use crate::scan::{self, Read};
 use crate::sublimation::{Matcher, Scratch};
 use crate::thumbs::{self, Picture};
-use crate::wake::Wake;
 
 /// What a window asks of the back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,8 +97,8 @@ pub enum Request {
     Also { span: Option<(usize, usize)>, rows: u64 },
     SelectAll,
     SelectNone,
-    /// Open the row the cursor is on: A folder is shown, and anything else
-    /// is given to what opens files.
+    /// Open the row the cursor is on: A folder is shown, an archive is
+    /// extracted, and anything else is given to what opens files.
     Enter,
     /// Open a row of the listing whose `rows` a snapshot gave, as Select
     /// takes one.
@@ -116,6 +117,9 @@ pub enum Request {
     Trash,
     /// What is selected, removed for good: The back asks first.
     Delete,
+    /// The archives among what is selected, each unpacked into a folder
+    /// beside it that is named for it.
+    Extract,
     /// The entry named `from` in the folder shown, given the name `to`:
     /// The cursor goes to it. An entry is named by its name and never by
     /// its row, which another may have taken by the time this is read.
@@ -640,6 +644,16 @@ impl Model {
         self.shown.iter().filter(|&&entry| self.picked.has(entry)).map(|&entry| self.dir.join(self.entries.file_name(entry))).collect()
     }
 
+    // Whether an entry is an archive GNOSIS extracts: A file, by its name.
+    fn is_archive(&self, entry: u32) -> bool {
+        self.meta[entry as usize].kind == Kind::File && archive::stem(self.entries.name(entry)).is_some()
+    }
+
+    // The archives among what is selected, as paths, in the order shown.
+    fn picked_archives(&self) -> Vec<PathBuf> {
+        self.shown.iter().filter(|&&entry| self.picked.has(entry) && self.is_archive(entry)).map(|&entry| self.dir.join(self.entries.file_name(entry))).collect()
+    }
+
     fn span(&mut self, from: usize, to: usize) {
         let Some(last) = self.shown.len().checked_sub(1) else {
             return;
@@ -697,6 +711,20 @@ fn one_filesystem(files: &[PathBuf], into: &Path) -> bool {
     files.iter().all(|file| file.symlink_metadata().is_ok_and(|meta| meta.dev() == there.dev()))
 }
 
+// A folder by the way down to it: A `..` in the path is the folder the one
+// before it is in, as Up has it.
+fn plain(dir: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in dir.components() {
+        if part == Component::ParentDir {
+            plain.pop();
+        } else {
+            plain.push(part);
+        }
+    }
+    plain
+}
+
 // What is done to files, one at a time, on a thread of its own.
 enum Task {
     Job(Job),
@@ -704,7 +732,6 @@ enum Task {
     NewFolder { dir: PathBuf, name: String },
 }
 
-// What a question is asked about, and is done once it is answered.
 // How files are put in a folder: Copied there, moved there, or moved there
 // as what was cut to the clipboard, which is counted.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -714,6 +741,7 @@ enum Put {
     Cut,
 }
 
+// What a question is asked about, and is done once it is answered.
 enum Pending {
     Paste { files: Vec<PathBuf>, into: PathBuf, put: Put },
     Delete(Vec<PathBuf>),
@@ -1167,8 +1195,10 @@ impl Thread {
         let answered = matches!(request, Request::Answer(Answer::Clash(_)));
         self.model.pastes += (!answered && matches!(pending, Some(Pending::Paste { put: Put::Cut, .. }))) as u64;
         match request {
-            Request::Open(dir) if dir == self.model.dir => self.reload(),
-            Request::Open(dir) => self.visit(Place { dir, cursor: None }),
+            Request::Open(dir) => match plain(&dir) {
+                dir if dir == self.model.dir => self.reload(),
+                dir => self.visit(Place { dir, cursor: None }),
+            },
             Request::Up => {
                 let dir = self.model.dir.clone();
                 if let Some(parent) = dir.parent() {
@@ -1289,6 +1319,12 @@ impl Thread {
                 if !paths.is_empty() {
                     self.model.asks = Some(Question::Delete { count: paths.len() });
                     self.pending = Some(Pending::Delete(paths));
+                }
+            }
+            Request::Extract => {
+                let archives = self.model.picked_archives();
+                if !archives.is_empty() {
+                    self.task(Task::Job(Job::Extract(archives)));
                 }
             }
             Request::Rename { from, to } => {
@@ -1422,8 +1458,10 @@ impl Thread {
     }
 
     // A row opened. A folder, or a link to one, is the folder shown from
-    // here on. Anything else is given to the opener, started and waited
-    // for on a thread of its own.
+    // here on. An archive is extracted: The opener knows GNOSIS for what
+    // opens one, and would show this folder again in a second window.
+    // Anything else is given to the opener, started and waited for on a
+    // thread of its own.
     fn open(&mut self, row: usize) {
         let Some(&entry) = self.model.shown.get(row) else {
             return;
@@ -1431,6 +1469,9 @@ impl Thread {
         let path = self.model.dir.join(self.model.entries.file_name(entry));
         if self.model.meta[entry as usize].kind == Kind::Folder {
             return self.visit(Place { dir: path, cursor: None });
+        }
+        if self.model.is_archive(entry) {
+            return self.task(Task::Job(Job::Extract(vec![path])));
         }
         let mut words = self.opener.split_whitespace().map(str::to_string).collect::<Vec<_>>().into_iter();
         let Some(program) = words.next() else {
@@ -1526,9 +1567,16 @@ impl Thread {
                 self.busy = false;
                 // A folder that was shown and is gone: The one it was in is
                 // shown in its place, or the nearest above it that is there.
+                // What is no folder is shown in the one it is in, the cursor
+                // on it: A file GNOSIS was opened on, or one whose path was
+                // typed.
                 let parent = self.model.dir.parent().map(Path::to_path_buf);
                 match parent {
                     Some(dir) if self.shown && e.kind() == std::io::ErrorKind::NotFound => self.go(Place { dir, cursor: None }),
+                    Some(dir) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                        let cursor = self.model.dir.file_name().map(|name| name.to_string_lossy().into_owned());
+                        self.go(Place { dir, cursor });
+                    }
                     _ => self.model.fail(e.to_string()),
                 }
             }
@@ -1611,7 +1659,7 @@ impl Back {
         let (to, inbox) = mpsc::channel();
         let post = Post { to, wake: Arc::new(Wake::new()?) };
         let published = Arc::new(Wake::new()?);
-        let model = Model::new(dir, order, hidden);
+        let model = Model::new(plain(&dir), order, hidden);
         let current = Arc::new(Mutex::new(Arc::new(model.snapshot(0))));
         let thread = Thread {
             model,

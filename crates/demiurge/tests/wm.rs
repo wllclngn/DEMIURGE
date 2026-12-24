@@ -14,10 +14,9 @@ use smithay::wayland::xwayland_shell::XWaylandShellState;
 
 use demiurge_core::{Action, Layout};
 use demiurge::wm::Wm;
-use demiurge_core::config::{Config, Keybind, MenuRow, Paths, Session};
+use demiurge_core::config::{Config, Keybind, MenuRow, Paths};
 use demiurge_core::menu::Row;
 use demiurge::menu::Kind;
-use demiurge::session::{seed_config, settings_command};
 use smithay::backend::input::{ButtonState, KeyState};
 use smithay::input::keyboard::XkbConfig;
 use smithay::output::{Mode, PhysicalProperties, Subpixel};
@@ -55,28 +54,6 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Client {
     ) {
     }
 }
-impl Dispatch<wl_compositor::WlCompositor, ()> for Client {
-    fn event(
-        _: &mut Self,
-        _: &wl_compositor::WlCompositor,
-        _: wl_compositor::Event,
-        _: &(),
-        _: &ClientConnection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<wl_surface::WlSurface, ()> for Client {
-    fn event(
-        _: &mut Self,
-        _: &wl_surface::WlSurface,
-        _: wl_surface::Event,
-        _: &(),
-        _: &ClientConnection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
     fn event(
         _: &mut Self,
@@ -109,31 +86,11 @@ delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Client: ignore wl_buffer::WlBuffer);
 delegate_noop!(Client: ignore wl_seat::WlSeat);
-impl Dispatch<xdg_popup::XdgPopup, ()> for Client {
-    fn event(_: &mut Self, _: &xdg_popup::XdgPopup, _: xdg_popup::Event, _: &(), _: &ClientConnection, _: &QueueHandle<Self>) {}
-}
-impl Dispatch<xdg_positioner::XdgPositioner, ()> for Client {
-    fn event(
-        _: &mut Self,
-        _: &xdg_positioner::XdgPositioner,
-        _: xdg_positioner::Event,
-        _: &(),
-        _: &ClientConnection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
-    fn event(
-        _: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
-        _: xdg_toplevel::Event,
-        _: &(),
-        _: &ClientConnection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+delegate_noop!(Client: ignore wl_compositor::WlCompositor);
+delegate_noop!(Client: ignore wl_surface::WlSurface);
+delegate_noop!(Client: ignore xdg_popup::XdgPopup);
+delegate_noop!(Client: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
 
 // Build a headless Wm: every protocol state object constructs from
 // a DisplayHandle alone (no winit / GL / DRM), so the tiling-model
@@ -193,37 +150,31 @@ fn headless_wm_with(cfg: Config) -> (Display<Wm>, Wm) {
 }
 
 #[test]
-fn default_config_has_three_tags() {
-    let (_d, wm) = headless_wm();
-    assert_eq!(wm.num_tags, 3);
-    assert_eq!(wm.active_tags, vec![0]);
-    assert_eq!(wm.layouts.len(), 3);
+fn a_session_starts_on_the_first_of_three_tags_and_runs_until_it_is_quit() {
+    let (_d, mut wm) = headless_wm();
+    assert_eq!((wm.num_tags, wm.layouts.len()), (3, 3));
+    assert_eq!(wm.active_tags, [0]);
     assert!(wm.running);
+    wm.handle_action(&Action::Quit);
+    assert!(!wm.running);
 }
 
+// A tag is viewed by its number, one there is not passed over, and along
+// the row, round its ends.
 #[test]
-fn view_tag_switches_active_tag() {
+fn a_tag_is_viewed_by_its_number_and_along_the_row() {
     let (_d, mut wm) = headless_wm();
-    wm.handle_action(&Action::ViewTag(2));
-    assert_eq!(wm.active_tags[0], 2);
-}
-
-#[test]
-fn view_tag_out_of_range_is_ignored() {
-    let (_d, mut wm) = headless_wm();
-    wm.handle_action(&Action::ViewTag(99));
-    assert_eq!(wm.active_tags[0], 0);
-}
-
-#[test]
-fn view_next_and_prev_tag_wrap() {
-    let (_d, mut wm) = headless_wm();
-    wm.handle_action(&Action::ViewNextTag);
-    assert_eq!(wm.active_tags[0], 1);
-    // From tag 0, prev wraps to the last tag (num_tags - 1).
-    let (_d2, mut wm2) = headless_wm();
-    wm2.handle_action(&Action::ViewPrevTag);
-    assert_eq!(wm2.active_tags[0], 2);
+    for (action, tag) in [
+        (Action::ViewTag(99), 0),
+        (Action::ViewPrevTag, 2),
+        (Action::ViewNextTag, 0),
+        (Action::ViewNextTag, 1),
+        (Action::ViewTag(2), 2),
+        (Action::ViewTag(99), 2),
+    ] {
+        wm.handle_action(&action);
+        assert_eq!(wm.active_tags[0], tag, "{action:?}");
+    }
 }
 
 #[test]
@@ -242,14 +193,6 @@ fn toggle_layout_cycles_active_tag() {
 }
 
 #[test]
-fn quit_clears_running() {
-    let (_d, mut wm) = headless_wm();
-    assert!(wm.running);
-    wm.handle_action(&Action::Quit);
-    assert!(!wm.running);
-}
-
-#[test]
 fn focus_relative_actions_noop_without_focus() {
     // With no clients/focus, the focus-relative actions must be
     // harmless no-ops (not panic, not mutate tag state).
@@ -257,6 +200,7 @@ fn focus_relative_actions_noop_without_focus() {
     wm.handle_action(&Action::MoveToTag(1));
     wm.handle_action(&Action::ToggleFullscreen);
     wm.handle_action(&Action::ToggleAbove);
+    wm.handle_action(&Action::ToggleTitleBar);
     wm.handle_action(&Action::CloseWindow);
     wm.handle_action(&Action::MruNext);
     assert_eq!(wm.active_tags[0], 0);
@@ -274,6 +218,10 @@ enum Request {
     // A popup of 100 by 80 opening down and right from this point of its
     // window geometry, configured and committed.
     Popup(i32, i32),
+    // One such that takes the keyboard and the pointer, as a menu does.
+    Menu(i32, i32),
+    // Every popup it has, closed.
+    ClosePopups,
     // A resize from these edges, as a client drawing its own borders asks
     // for one when its border is pressed.
     Resize(xdg_toplevel::ResizeEdge),
@@ -374,7 +322,7 @@ impl Toplevel {
                         xsurf.set_window_geometry(0, 0, w, h);
                         surface.commit();
                     }
-                    Request::Popup(x, y) => {
+                    Request::Popup(x, y) | Request::Menu(x, y) => {
                         let positioner = wm_base.create_positioner(&qh, ());
                         positioner.set_size(100, 80);
                         positioner.set_anchor_rect(x, y, 1, 1);
@@ -383,6 +331,10 @@ impl Toplevel {
                         let popup_surface = compositor.create_surface(&qh, ());
                         let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, ());
                         let popup = popup_xdg.get_popup(Some(&xsurf), &positioner, &qh, ());
+                        if let Request::Menu(..) = request {
+                            let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ()).expect("bind wl_seat");
+                            popup.grab(&seat, 0);
+                        }
                         popup_surface.commit();
                         // Its configure is acked as it is dispatched, and the
                         // buffer committed after it takes the place it names.
@@ -395,6 +347,13 @@ impl Toplevel {
                         popup_surface.attach(Some(&buffer), 0, 0);
                         popup_surface.commit();
                         popups.push((popup, popup_xdg, popup_surface, positioner, buffer, pool, shm, memory));
+                    }
+                    Request::ClosePopups => {
+                        for (popup, popup_xdg, popup_surface, ..) in popups.drain(..) {
+                            popup.destroy();
+                            popup_xdg.destroy();
+                            popup_surface.destroy();
+                        }
                     }
                     Request::Resize(edges) => {
                         let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=1, ()).expect("bind wl_seat");
@@ -509,6 +468,38 @@ fn zoom_fills_the_work_area_and_maximize_requests_zoom() {
     assert_eq!(geometry(&wm), tile);
 }
 
+// A tile is not zoomed: A window zoomed as its tag floated is a tile like the
+// others once the tag tiles, zooms there as they do, and floats again where it
+// was before its zoom. One that floats for its zoom alone is back among them
+// as it is put there.
+#[test]
+fn a_tile_is_not_zoomed() {
+    let (mut display, mut wm) = headless_wm();
+    let top = Toplevel::map(&mut display, &mut wm);
+    let _beside = Toplevel::map(&mut display, &mut wm);
+    top.ask(Request::Geometry(400, 300));
+    assert!(pump_until(&mut display, &mut wm, |wm| geometry(wm).2 == 400), "the window's size never reached the Wm");
+    let (id, own) = (wm.clients[0].id, geometry(&wm));
+    wm.focus_client(id);
+
+    wm.handle_action(&Action::ZoomIn);
+    let zoomed = geometry(&wm);
+    wm.handle_action(&Action::ToggleLayout);
+    assert_eq!(wm.layouts[0], Layout::Tile);
+    let tile = geometry(&wm);
+    assert_ne!(tile, zoomed, "the window is not a tile beside the other");
+    assert!(!maximized(&wm), "a tile is told it is maximized");
+    wm.handle_action(&Action::ZoomIn);
+    assert_eq!((geometry(&wm), maximized(&wm)), (zoomed, true), "a tile once zoomed as its tag floated does not zoom");
+    wm.handle_action(&Action::ToggleAbove);
+    assert_eq!((geometry(&wm), maximized(&wm)), (tile, false), "the zoomed tile is not back among them");
+
+    while wm.layouts[0] != Layout::Floating {
+        wm.handle_action(&Action::ToggleLayout);
+    }
+    assert_eq!((geometry(&wm), maximized(&wm)), (own, false), "the window does not float where it was before its zoom");
+}
+
 // Keys by their evdev codes, pressed through the compositor's keyboard
 // filter as a keyboard would.
 const KEY_ESC: u32 = 1;
@@ -597,6 +588,146 @@ fn escape_closes_the_run_prompt() {
     assert_eq!(prompt.input, "");
 }
 
+const KEY_BACKSPACE: u32 = 14;
+const KEY_ARROW_RIGHT: u32 = 106;
+
+fn press(wm: &mut Wm, code: u32) {
+    wm.key((code + 8).into(), KeyState::Pressed, 0);
+}
+
+fn release(wm: &mut Wm, code: u32) {
+    wm.key((code + 8).into(), KeyState::Released, 0);
+}
+
+// A bind that steps acts again while its key is held, at [input.keyboard]'s
+// rate, until the key is let go, its modifier is, or another key is pressed.
+// No other bind does: A toggle held acts once. key_repeat is what the held
+// key's timer calls, and answers with the wait until its next call.
+#[test]
+fn a_held_bind_that_steps_acts_again_and_a_toggle_acts_once() {
+    let mut cfg = Config::default();
+    cfg.input.keyboard.repeat_rate = 10;
+    cfg.keybinds = vec![bind(&["Super"], "Right", "view_next_tag"), bind(&["Super"], "t", "toggle_layout")];
+    let (_d, mut wm) = headless_wm_with(cfg);
+
+    press(&mut wm, KEY_LEFTMETA);
+    assert_eq!(wm.key_repeat(), None, "a modifier held repeats");
+    press(&mut wm, KEY_ARROW_RIGHT);
+    assert_eq!(wm.active_tags[0], 1, "the bind's press did not act");
+    assert_eq!(wm.key_repeat(), Some(Duration::from_millis(100)), "view_next_tag held does not act again ten times a second");
+    assert_eq!(wm.key_repeat(), Some(Duration::from_millis(100)));
+    assert_eq!(wm.active_tags[0], 0, "two repeats did not step two tags on");
+    release(&mut wm, KEY_ARROW_RIGHT);
+    assert_eq!(wm.key_repeat(), None, "the key let go acts again");
+    assert_eq!(wm.active_tags[0], 0);
+
+    // Its modifier let go first.
+    press(&mut wm, KEY_ARROW_RIGHT);
+    assert_eq!(wm.active_tags[0], 1);
+    release(&mut wm, KEY_LEFTMETA);
+    assert_eq!(wm.key_repeat(), None, "the bind acts again with its modifier let go");
+    release(&mut wm, KEY_ARROW_RIGHT);
+
+    // Another key pressed: A toggle, which acts once however long it is held.
+    press(&mut wm, KEY_LEFTMETA);
+    press(&mut wm, KEY_ARROW_RIGHT);
+    assert_eq!(wm.active_tags[0], 2);
+    press(&mut wm, evdev('t'));
+    assert_eq!(wm.layouts[2], Layout::Tile, "Super+T did not toggle the layout");
+    assert_eq!(wm.key_repeat(), None, "a toggle held acts again, or the key held before it does");
+    assert_eq!((wm.active_tags[0], wm.layouts[2]), (2, Layout::Tile));
+
+    // A config applied changes the rate of the next repeat.
+    release(&mut wm, evdev('t'));
+    release(&mut wm, KEY_ARROW_RIGHT);
+    press(&mut wm, KEY_ARROW_RIGHT);
+    let mut cfg = Config::default();
+    cfg.input.keyboard.repeat_rate = 50;
+    cfg.keybinds = vec![bind(&["Super"], "Right", "view_next_tag")];
+    wm.apply_config(&cfg);
+    assert_eq!(wm.key_repeat(), Some(Duration::from_millis(20)), "a saved repeat_rate did not reach the held key");
+}
+
+// A key held in the run prompt types again, and BackSpace takes characters
+// away until none is left. Tab and Return act once, and nothing is typed
+// once the session is locked.
+#[test]
+fn a_key_held_in_the_run_prompt_types_and_erases_again() {
+    let (_d, mut wm) = headless_wm();
+    run_prompt_bound(&mut wm);
+    let typed = |wm: &Wm| wm.prompt.as_ref().expect("the prompt closed").input.clone();
+    press(&mut wm, KEY_LEFTMETA);
+    press(&mut wm, evdev('r'));
+    assert!(wm.prompt.is_some(), "Super+R opened no prompt");
+    assert_eq!(wm.key_repeat(), None, "the bind that opens the prompt acts again while held");
+    release(&mut wm, evdev('r'));
+    release(&mut wm, KEY_LEFTMETA);
+
+    press(&mut wm, evdev('x'));
+    assert_eq!(wm.key_repeat(), Some(Duration::from_millis(40)), "a held letter is not typed again 25 times a second");
+    assert_eq!(wm.key_repeat(), Some(Duration::from_millis(40)));
+    assert_eq!(typed(&wm), "xxx");
+    release(&mut wm, evdev('x'));
+    assert_eq!(wm.key_repeat(), None, "the letter let go is typed again");
+    assert_eq!(typed(&wm), "xxx");
+
+    press(&mut wm, KEY_TAB);
+    assert_eq!(wm.key_repeat(), None, "Tab held acts again");
+    release(&mut wm, KEY_TAB);
+
+    press(&mut wm, KEY_BACKSPACE);
+    let erased = [wm.key_repeat().is_some(), wm.key_repeat().is_some(), wm.key_repeat().is_some()];
+    assert_eq!(erased, [true, true, false], "BackSpace held did not stop with nothing left to take");
+    assert_eq!(typed(&wm), "");
+    release(&mut wm, KEY_BACKSPACE);
+
+    // Under the lock the prompt takes no key, nor a held one's repeat.
+    press(&mut wm, evdev('x'));
+    wm.lock_active = true;
+    assert_eq!(wm.key_repeat(), None, "a key held as the lock came is typed again under it");
+    wm.lock_active = false;
+    assert_eq!(typed(&wm), "x");
+    release(&mut wm, evdev('x'));
+
+    chord(&mut wm, &[KEY_BACKSPACE]);
+    type_text(&mut wm, "true");
+    press(&mut wm, KEY_ENTER);
+    assert!(wm.prompt.is_none(), "Return left the prompt open");
+    assert_eq!(wm.key_repeat(), None, "Return held acts again");
+}
+
+// A key held in a menu steps along it again. Return picks once: Held on Shut
+// Down…, it leaves the question open, whose first row is the command.
+#[test]
+fn a_key_held_in_a_menu_steps_again_and_return_picks_once() {
+    let (_d, mut wm) = headless_wm();
+    let systemctl = Systemctl::stand_in(&mut wm);
+    wm.handle_action(&Action::SystemMenu);
+    let chosen = |wm: &Wm| wm.menu.as_ref().expect("no menu is open").menu.selected;
+    let first = chosen(&wm);
+    press(&mut wm, KEY_DOWN);
+    let second = chosen(&wm);
+    assert_ne!(second, first, "Down did not move the choice");
+    assert!(wm.key_repeat().is_some(), "Down held in a menu does not step again");
+    assert_ne!(chosen(&wm), second, "the repeat did not move the choice on");
+    release(&mut wm, KEY_DOWN);
+    assert_eq!(wm.key_repeat(), None, "Down let go steps again");
+
+    down_to(&mut wm, "Shut Down…");
+    press(&mut wm, KEY_ENTER);
+    assert_eq!(rows(&wm), ["Shut Down", "Cancel"]);
+    assert_eq!(wm.key_repeat(), None, "Return held picks again");
+    assert_eq!(rows(&wm), ["Shut Down", "Cancel"], "Return held on Shut Down… answered its question");
+    release(&mut wm, KEY_ENTER);
+    let asked = systemctl.asked(0);
+    assert!(asked.is_empty(), "Return held shut the machine down: {asked:?}");
+
+    // Down held as the menu closes steps nothing after it.
+    press(&mut wm, KEY_DOWN);
+    wm.close_menu();
+    assert_eq!(wm.key_repeat(), None, "a key held in a menu acts again once the menu is closed");
+}
+
 // The bar's middle: Nothing for an untitled window, then the focused
 // window's title, and a notification over it.
 #[test]
@@ -626,6 +757,21 @@ fn pointer_at(wm: &mut Wm, x: i32, y: i32) {
 
 fn click(wm: &mut Wm, button: u32, pressed: bool) {
     wm.pointer_button(button, if pressed { ButtonState::Pressed } else { ButtonState::Released }, 0);
+}
+
+// A button pressed at one point and let go at another.
+fn drag(wm: &mut Wm, button: u32, from: (i32, i32), to: (i32, i32)) {
+    pointer_at(wm, from.0, from.1);
+    click(wm, button, true);
+    pointer_at(wm, to.0, to.1);
+    click(wm, button, false);
+}
+
+// The left button's, with Super held.
+fn super_drag(wm: &mut Wm, from: (i32, i32), to: (i32, i32)) {
+    press(wm, KEY_LEFTMETA);
+    drag(wm, BTN_LEFT, from, to);
+    release(wm, KEY_LEFTMETA);
 }
 
 // A cherrypie stand-in on the policy socket: Every request it is sent.
@@ -695,24 +841,15 @@ fn super_drag_moves_and_resizes_a_window_and_tells_cherrypie() {
     let (x, y, w, h) = geometry(&wm);
     let id = wm.clients[0].id;
 
-    pointer_at(&mut wm, x + 20, y + 20);
-    click(&mut wm, BTN_LEFT, true);
-    pointer_at(&mut wm, x + 120, y + 80);
-    click(&mut wm, BTN_LEFT, false);
+    drag(&mut wm, BTN_LEFT, (x + 20, y + 20), (x + 120, y + 80));
     assert_eq!(geometry(&wm), (x, y, w, h), "a press without Super moved the window");
 
-    pointer_at(&mut wm, x + 20, y + 20);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Pressed, 0);
-    click(&mut wm, BTN_LEFT, true);
-    pointer_at(&mut wm, x + 120, y + 80);
-    click(&mut wm, BTN_LEFT, false);
+    press(&mut wm, KEY_LEFTMETA);
+    drag(&mut wm, BTN_LEFT, (x + 20, y + 20), (x + 120, y + 80));
     assert!(wm.clients[0].floating, "the window dragged stayed in its tile");
     assert_eq!(geometry(&wm), (x + 100, y + 60, w, h));
-
-    click(&mut wm, BTN_RIGHT, true);
-    pointer_at(&mut wm, x + 170, y + 110);
-    click(&mut wm, BTN_RIGHT, false);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Released, 0);
+    drag(&mut wm, BTN_RIGHT, (x + 120, y + 80), (x + 170, y + 110));
+    release(&mut wm, KEY_LEFTMETA);
     assert_eq!(geometry(&wm), (x + 100, y + 60, w + 50, h + 30));
 
     let rect = |body: &serde_json::Value| {
@@ -765,12 +902,14 @@ fn a_tagged_spawns_first_window_lands_on_its_tag() {
 
 const KEY_DOWN: u32 = 108;
 
-// Minimize hides a window on its tag, out of the tiles and focus. The tag's
-// key again opens the tag menu, the minimized window marked; Escape closes
-// it, and Down then Return brings the window back, focused.
+// Minimize hides a window on its tag, out of the tiles and focus. The key of
+// the tag in view opens no menu; a click on the tag opens the tag menu, the
+// minimized window marked. Escape closes it, and Down to the window's row
+// then Return brings the window back, focused.
 #[test]
 fn a_minimized_window_comes_back_from_the_tag_menu() {
     let (mut display, mut wm) = headless_wm();
+    wm.seat.add_pointer();
     let _a = Toplevel::map(&mut display, &mut wm);
     let _b = Toplevel::map(&mut display, &mut wm);
     wm.handle_action(&Action::ToggleLayout);
@@ -785,7 +924,10 @@ fn a_minimized_window_comes_back_from_the_tag_menu() {
     assert!(geometry(&wm).2 > half.2, "the other window did not take the minimized one's tile");
 
     wm.handle_action(&Action::ViewTag(0));
-    let open = wm.menu.as_ref().expect("the tag's key again opened no menu");
+    assert!(wm.menu.is_none(), "the key of the tag in view opened a menu");
+    let tag = (wm.cells.tags[0].0 + wm.cells.tags[0].1) / 2;
+    left_click(&mut wm, tag, 5);
+    let open = wm.menu.as_ref().expect("a click on the tag in view opened no menu");
     assert_eq!(open.kind, Kind::Tag);
     let listed: Vec<_> = open
         .menu
@@ -797,11 +939,12 @@ fn a_minimized_window_comes_back_from_the_tag_menu() {
         })
         .collect();
     assert_eq!(listed, vec![(a, false), (b, true)]);
-    assert_eq!(open.menu.selected, Some(0));
+    assert_eq!(open.menu.selected, None, "a click opened the menu with a row chosen");
     chord(&mut wm, &[KEY_ESC]);
     assert!(wm.menu.is_none(), "Escape left the menu open");
 
-    wm.handle_action(&Action::ViewTag(0));
+    left_click(&mut wm, tag, 5);
+    chord(&mut wm, &[KEY_DOWN]);
     chord(&mut wm, &[KEY_DOWN]);
     chord(&mut wm, &[KEY_ENTER]);
     assert!(wm.menu.is_none(), "Return left the menu open");
@@ -832,38 +975,23 @@ fn a_floating_window_takes_its_own_size_centered() {
 // and again zooms it back; on the minimize light minimizes it.
 #[test]
 fn a_titled_window_carries_its_bar_and_its_lights_act() {
-    use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
-    let mut cfg = Config::default();
-    cfg.general.title_bars = true;
-    let (mut display, mut wm) = headless_wm_with(cfg);
-    wm.seat.add_pointer();
-    let top = Toplevel::map(&mut display, &mut wm);
-    // Server-side, as xdg-decoration's handler sets it for a window asking.
-    wm.clients[0].toplevel.xdg().unwrap().with_pending_state(|s| s.decoration_mode = Some(Mode::ServerSide));
-    top.ask(Request::Geometry(400, 300));
-    assert!(pump_until(&mut display, &mut wm, |wm| geometry(wm).2 == 400), "the window's size never reached the Wm");
+    let (_display, mut wm, _top) = titled_window();
     let (x, y, w, h) = geometry(&wm);
     assert_eq!((w, h), (400, 330), "the bar is not inside the window's size");
     assert_eq!(wm.clients[0].surface_origin().y, y + 30, "the client is not drawn below its bar");
 
-    pointer_at(&mut wm, x + 58, y + 15);
-    click(&mut wm, BTN_LEFT, true);
-    click(&mut wm, BTN_LEFT, false);
+    left_click(&mut wm, x + 58, y + 15);
     assert!(wm.clients[0].saved_zoom.is_some(), "the zoom light did not zoom the window");
     let bar = wm.bar_height;
     let room = wm.clients[0].toplevel.xdg().unwrap().with_pending_state(|s| s.size);
     assert_eq!(room, Some((1280, (800 - bar - 30) as i32).into()), "the zoomed client was not told the room below its bar");
 
     let (zx, zy, _, _) = geometry(&wm);
-    pointer_at(&mut wm, zx + 58, zy + 15);
-    click(&mut wm, BTN_LEFT, true);
-    click(&mut wm, BTN_LEFT, false);
+    left_click(&mut wm, zx + 58, zy + 15);
     assert!(wm.clients[0].saved_zoom.is_none(), "the zoom light did not zoom the window back");
     assert_eq!(geometry(&wm), (x, y, w, h));
 
-    pointer_at(&mut wm, x + 38, y + 15);
-    click(&mut wm, BTN_LEFT, true);
-    click(&mut wm, BTN_LEFT, false);
+    left_click(&mut wm, x + 38, y + 15);
     assert!(wm.clients[0].minimized, "the minimize light did not minimize the window");
 }
 
@@ -876,6 +1004,7 @@ fn titled_window() -> (Display<Wm>, Wm, Toplevel) {
     let (mut display, mut wm) = headless_wm_with(cfg);
     wm.seat.add_pointer();
     let top = Toplevel::map(&mut display, &mut wm);
+    // Server-side, as xdg-decoration's handler sets it for a window asking.
     wm.clients[0].toplevel.xdg().unwrap().with_pending_state(|s| s.decoration_mode = Some(Mode::ServerSide));
     top.ask(Request::Geometry(400, 300));
     assert!(pump_until(&mut display, &mut wm, |wm| geometry(wm).2 == 400), "the window's size never reached the Wm");
@@ -894,19 +1023,11 @@ fn the_title_bar_and_super_drag_move_a_titled_window() {
     let (_display, mut wm, _top) = titled_window();
     let (x, y, w, h) = geometry(&wm);
 
-    pointer_at(&mut wm, x + 150, y + 15);
-    click(&mut wm, BTN_LEFT, true);
-    pointer_at(&mut wm, x + 250, y + 65);
-    click(&mut wm, BTN_LEFT, false);
+    drag(&mut wm, BTN_LEFT, (x + 150, y + 15), (x + 250, y + 65));
     assert_eq!(geometry(&wm), (x + 100, y + 50, w, h), "the title bar's drag did not move the window");
     assert_eq!(wm.clients[0].surface_origin(), (x + 100, y + 80).into(), "the client did not go with its bar");
 
-    pointer_at(&mut wm, x + 350, y + 200);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Pressed, 0);
-    click(&mut wm, BTN_LEFT, true);
-    pointer_at(&mut wm, x + 300, y + 200);
-    click(&mut wm, BTN_LEFT, false);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Released, 0);
+    super_drag(&mut wm, (x + 350, y + 200), (x + 300, y + 200));
     assert_eq!(geometry(&wm), (x + 50, y + 50, w, h), "Super and a drag from inside it did not move the window");
     assert_eq!(wm.clients[0].surface_origin(), (x + 50, y + 80).into());
 }
@@ -950,6 +1071,73 @@ fn fullscreen_hides_the_title_bar_and_leaving_restores_it() {
     assert_eq!(told(&wm), Some((400, 300)));
 }
 
+// toggle_title_bar hides the focused window's title bar and brings it back:
+// What is under the bar keeps its size and the window its corner, and no
+// light acts where the bar was. A zoomed window keeps its work area, the
+// client given the bar's room.
+#[test]
+fn toggle_title_bar_hides_the_compositors_bar_and_brings_it_back() {
+    let (_display, mut wm, _top) = titled_window();
+    let (x, y, w, h) = geometry(&wm);
+    assert_eq!((w, h), (400, 330));
+
+    wm.handle_action(&Action::ToggleTitleBar);
+    assert_eq!(geometry(&wm), (x, y, 400, 300), "the window under a hidden bar did not keep its size and its corner");
+    assert_eq!(wm.clients[0].surface_origin(), (x, y).into(), "a hidden bar still stands over its window");
+    assert_eq!(told(&wm), Some((400, 300)));
+    left_click(&mut wm, x + 38, y + 15);
+    assert!(!wm.clients[0].minimized, "the minimize light of a hidden bar still acts");
+
+    wm.handle_action(&Action::ToggleTitleBar);
+    assert_eq!(geometry(&wm), (x, y, 400, 330), "the bar did not come back where it stood");
+    assert_eq!(wm.clients[0].surface_origin(), (x, y + 30).into());
+    assert_eq!(told(&wm), Some((400, 300)));
+
+    wm.handle_action(&Action::ZoomIn);
+    let (zoomed, bar) = (geometry(&wm), wm.bar_height as i32);
+    assert_eq!(told(&wm), Some((1280, 800 - bar - 30)));
+    wm.handle_action(&Action::ToggleTitleBar);
+    assert_eq!(geometry(&wm), zoomed, "a zoomed window left its work area as its bar went");
+    assert_eq!(told(&wm), Some((1280, 800 - bar)), "a zoomed client was not given its bar's room");
+    wm.handle_action(&Action::ToggleTitleBar);
+    assert_eq!(geometry(&wm), zoomed);
+    assert_eq!(told(&wm), Some((1280, 800 - bar - 30)));
+    wm.handle_action(&Action::ZoomOut);
+    assert_eq!(geometry(&wm), (x, y, 400, 330), "zoomed out, the window is not where it was");
+}
+
+// A window that draws its own title bar where it is told to is told the
+// compositor draws one while its bar is hidden, and draws none; brought
+// back, it is told to draw its own again. A config that turns title bars
+// off and on leaves a hidden bar hidden.
+#[test]
+fn toggle_title_bar_hides_the_bar_a_window_draws_itself() {
+    use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as Decoration;
+    use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+    let titled = || {
+        let mut cfg = Config::default();
+        cfg.general.title_bars = true;
+        cfg
+    };
+    let (mut display, mut wm) = headless_wm_with(titled());
+    let _top = Toplevel::map(&mut display, &mut wm);
+    let toplevel = wm.clients[0].toplevel.xdg().expect("an xdg toplevel").clone();
+    let mode = |wm: &Wm| wm.clients[0].toplevel.xdg().expect("an xdg toplevel").with_pending_state(|s| s.decoration_mode);
+    wm.request_mode(toplevel, Decoration::ClientSide);
+    assert_eq!(mode(&wm), Some(Decoration::ClientSide));
+
+    wm.handle_action(&Action::ToggleTitleBar);
+    assert_eq!(mode(&wm), Some(Decoration::ServerSide), "a window whose bar is hidden is left to draw its own");
+    assert_eq!(wm.clients[0].decor, 0, "a window whose bar is hidden wears the compositor's");
+    wm.apply_config(&Config::default());
+    wm.apply_config(&titled());
+    assert_eq!(mode(&wm), Some(Decoration::ServerSide), "title bars turned off and on gave a hidden bar back");
+
+    wm.handle_action(&Action::ToggleTitleBar);
+    assert_eq!(mode(&wm), Some(Decoration::ClientSide), "its bar brought back, the window was not told to draw it");
+    assert_eq!(wm.clients[0].decor, 0);
+}
+
 // Leaving fullscreen returns a window to where it was moved, and not to
 // where it was first placed.
 #[test]
@@ -961,12 +1149,7 @@ fn leaving_fullscreen_returns_to_where_the_window_moved() {
     assert!(pump_until(&mut display, &mut wm, |wm| geometry(wm).2 == 300), "the window's size never reached the Wm");
     let (x, y, w, h) = geometry(&wm);
 
-    pointer_at(&mut wm, x + 20, y + 20);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Pressed, 0);
-    click(&mut wm, BTN_LEFT, true);
-    pointer_at(&mut wm, x + 170, y + 120);
-    click(&mut wm, BTN_LEFT, false);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Released, 0);
+    super_drag(&mut wm, (x + 20, y + 20), (x + 170, y + 120));
     let moved = (x + 150, y + 100, w, h);
     assert_eq!(geometry(&wm), moved);
 
@@ -988,12 +1171,7 @@ fn a_drag_ends_the_zoom() {
     wm.handle_action(&Action::ZoomIn);
     assert_eq!(geometry(&wm), (0, bar as i32, 1280, 800 - bar));
 
-    pointer_at(&mut wm, 640, 360);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Pressed, 0);
-    click(&mut wm, BTN_LEFT, true);
-    pointer_at(&mut wm, 690, 400);
-    click(&mut wm, BTN_LEFT, false);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Released, 0);
+    super_drag(&mut wm, (640, 360), (690, 400));
     let dragged = (50, bar as i32 + 40, 1280, 800 - bar);
     assert_eq!(geometry(&wm), dragged);
     assert!(wm.clients[0].saved_zoom.is_none(), "the window is still zoomed after the drag");
@@ -1059,6 +1237,16 @@ fn a_press_on_the_clock_hangs_the_calendar_under_it() {
     chord(&mut wm, &[KEY_DOWN]);
     assert_eq!(shown(&wm), Some(this), "back at this month, today is not marked");
 
+    // An arrow held turns the months again.
+    press(&mut wm, KEY_RIGHT);
+    assert!(wm.key_repeat().is_some(), "an arrow held over the calendar does not turn a month again");
+    assert_eq!(shown(&wm), Some(this.stepped(2, today)));
+    release(&mut wm, KEY_RIGHT);
+    assert_eq!(wm.key_repeat(), None);
+    chord(&mut wm, &[KEY_LEFT]);
+    chord(&mut wm, &[KEY_LEFT]);
+    assert_eq!(shown(&wm), Some(this));
+
     // Half a notch turns nothing; the other half makes the notch.
     assert!(wm.menu_wheel(7.5));
     assert_eq!(shown(&wm), Some(this));
@@ -1119,22 +1307,15 @@ fn a_cycle_raises_the_window_it_walks_to() {
     let at = |wm: &Wm, id: u64| wm.clients.iter().find(|c| c.id == id).map(|c| (c.x, c.y)).unwrap();
     assert_eq!(at(&wm, ia), at(&wm, ib), "the two windows do not lie one over the other");
     let (x, y) = at(&wm, ia);
-    // Super held, the window in front under the pointer is dragged ten
-    // pixels along.
-    let drag_front = |wm: &mut Wm| {
-        pointer_at(wm, x + 200, y + 150);
-        wm.key((KEY_LEFTMETA + 8).into(), KeyState::Pressed, 0);
-        click(wm, BTN_LEFT, true);
-        pointer_at(wm, x + 210, y + 150);
-        click(wm, BTN_LEFT, false);
-    };
 
     assert_eq!(wm.focused, Some(ib));
     wm.mru_cycle(true, false);
     assert_eq!((wm.focused, wm.mru.as_slice()), (Some(ia), &[ib, ia][..]), "the cycle did not walk to the other window with the ring as it was");
-    drag_front(&mut wm);
+    // Super held, a drag takes the window in front under the pointer.
+    press(&mut wm, KEY_LEFTMETA);
+    drag(&mut wm, BTN_LEFT, (x + 200, y + 150), (x + 210, y + 150));
     assert_eq!((at(&wm, ia), at(&wm, ib)), ((x + 10, y), (x, y)), "the window the cycle walked to is not the one in front");
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Released, 0);
+    release(&mut wm, KEY_LEFTMETA);
     assert!(wm.cycle.is_none(), "the cycle outlived its modifier");
 }
 
@@ -1154,17 +1335,9 @@ fn the_focused_window_is_in_front_of_a_fullscreen_one() {
     assert!(wm.fullscreen_shown(0));
     let at = |wm: &Wm| (wm.clients[1].x, wm.clients[1].y);
     let (x, y) = at(&wm);
-    let drag_front = |wm: &mut Wm| {
-        pointer_at(wm, x + 200, y + 150);
-        wm.key((KEY_LEFTMETA + 8).into(), KeyState::Pressed, 0);
-        click(wm, BTN_LEFT, true);
-        pointer_at(wm, x + 210, y + 150);
-        click(wm, BTN_LEFT, false);
-        wm.key((KEY_LEFTMETA + 8).into(), KeyState::Released, 0);
-    };
 
     wm.focus_client(over);
-    drag_front(&mut wm);
+    super_drag(&mut wm, (x + 200, y + 150), (x + 210, y + 150));
     assert_eq!(at(&wm), (x + 10, y), "the window focused over a fullscreen one is not in front of it");
     assert_eq!((wm.clients[0].x, wm.clients[0].y, wm.clients[0].fullscreen), (0, 0, true), "the drag reached the fullscreen window behind");
 
@@ -1251,7 +1424,8 @@ fn a_window_closing_under_the_tag_menu_leaves_it() {
             (rows, open.menu.selected)
         })
     };
-    wm.handle_action(&Action::ViewTag(0));
+    wm.open_tag_menu(0);
+    chord(&mut wm, &[KEY_DOWN]);
     chord(&mut wm, &[KEY_DOWN]);
     assert_eq!(listed(&wm), Some((ids.clone(), Some(1))));
 
@@ -1371,6 +1545,22 @@ fn a_config_applied_changes_the_binds_the_tiles_and_the_bar() {
     assert_eq!(wm.active_tags[0], 0, "a bind the config no longer holds acted");
 }
 
+// A config saved with another number of tags has them at the next start: The
+// bar keeps the tags there are by their names, and the rest of the config is
+// taken.
+#[test]
+fn a_config_saved_leaves_the_number_of_tags_to_the_next_start() {
+    let (_display, mut wm) = headless_wm();
+    let dir = tempfile::tempdir().expect("a directory for the config");
+    let file = dir.path().join("settings.toml");
+    wm.paths = Some(Paths::with_config(file.clone()));
+    for (saved, bar) in [(r#"["A", "B", "C"]"#, 50), (r#"["A", "B"]"#, 60), (r#"["A", "B", "C", "D"]"#, 70)] {
+        std::fs::write(&file, format!("[general]\ntags = {saved}\n[bar]\nheight = {bar}\n")).expect("the config is written");
+        wm.reload_config();
+        assert_eq!((wm.tag_names.join(" "), wm.cells.tags.len(), wm.bar_height), ("A B C".to_string(), 3, bar), "{saved}");
+    }
+}
+
 // A zoomed window follows the bar a config brings, and title bars come to a
 // floating window that asked for the compositor's as a config turns them
 // on, and go as one turns them off.
@@ -1465,6 +1655,69 @@ fn alt_tab_walks_the_ring_and_commits_on_release() {
     assert!(wm.cycle.is_none(), "letting Alt go left the cycle on");
     assert_eq!(wm.mru.as_slice(), &[a, c, b], "the window chosen is not the ring's front");
     assert_eq!(wm.focused, Some(a));
+}
+
+// Alt+Tab walks minimized windows too, each staying hidden while the cycle
+// lasts: One is not given the keyboard as the cycle reaches it, and comes
+// back, focused and at the ring's front, where the cycle ends on it. A tag's
+// only window comes back so, and a window alone on its tag that has the
+// keyboard starts no cycle.
+#[test]
+fn alt_tab_brings_back_the_minimized_window_it_ends_on() {
+    let alt_tab = || demiurge::keys::compile(&[bind(&["Alt"], "Tab", "mru_next")]);
+    let minimized = |wm: &Wm, id: u64| wm.clients.iter().any(|window| window.id == id && window.minimized);
+    let walked = |wm: &Wm| wm.cycle.as_ref().and_then(|cycle| cycle.current());
+
+    let (mut display, mut wm) = headless_wm();
+    wm.bindings = alt_tab();
+    let _a = Toplevel::map(&mut display, &mut wm);
+    let _b = Toplevel::map(&mut display, &mut wm);
+    let _c = Toplevel::map(&mut display, &mut wm);
+    let (a, b, c) = (wm.clients[0].id, wm.clients[1].id, wm.clients[2].id);
+    for id in [a, c, b] {
+        wm.focus_client(id);
+    }
+    wm.minimize(b);
+    assert_eq!((wm.focused, wm.mru.as_slice()), (Some(c), &[c, b, a][..]));
+
+    // Past the minimized window to another: It stays hidden.
+    press(&mut wm, KEY_LEFTALT);
+    chord(&mut wm, &[KEY_TAB]);
+    assert_eq!(walked(&wm), Some(b), "the cycle passed the minimized window by");
+    assert!(minimized(&wm, b), "a minimized window came back as the cycle reached it");
+    assert_eq!(wm.focused, Some(c), "a minimized window took the keyboard as the cycle reached it");
+    chord(&mut wm, &[KEY_TAB]);
+    assert_eq!((walked(&wm), wm.focused), (Some(a), Some(a)));
+    release(&mut wm, KEY_LEFTALT);
+    assert!(minimized(&wm, b), "a cycle that ended on another window brought the minimized one back");
+    assert_eq!((wm.focused, wm.mru.as_slice()), (Some(a), &[a, c, b][..]));
+
+    // Ending on it.
+    press(&mut wm, KEY_LEFTALT);
+    chord(&mut wm, &[KEY_TAB]);
+    chord(&mut wm, &[KEY_TAB]);
+    assert_eq!((walked(&wm), wm.focused), (Some(b), Some(c)));
+    release(&mut wm, KEY_LEFTALT);
+    assert!(!minimized(&wm, b), "the minimized window the cycle ended on stayed hidden");
+    assert_eq!((wm.focused, wm.mru.as_slice()), (Some(b), &[b, a, c][..]));
+
+    // A tag's only window.
+    let (mut display, mut wm) = headless_wm();
+    wm.bindings = alt_tab();
+    let _only = Toplevel::map(&mut display, &mut wm);
+    let only = wm.clients[0].id;
+    chord(&mut wm, &[KEY_LEFTALT, KEY_TAB]);
+    assert!(wm.cycle.is_none() && wm.focused == Some(only), "a window alone on its tag with the keyboard started a cycle");
+    wm.minimize(only);
+    assert_eq!(wm.focused, None);
+    press(&mut wm, KEY_LEFTALT);
+    chord(&mut wm, &[KEY_TAB]);
+    chord(&mut wm, &[KEY_TAB]);
+    assert_eq!(walked(&wm), Some(only), "Alt+Tab did not reach a tag's only window, minimized");
+    assert!(minimized(&wm, only));
+    release(&mut wm, KEY_LEFTALT);
+    assert!(!minimized(&wm, only), "a tag's only window did not come back");
+    assert_eq!(wm.focused, Some(only));
 }
 
 const KEY_GRAVE: u32 = 41;
@@ -1580,6 +1833,94 @@ fn tuxs_menu_opens_from_its_key_with_the_rows_macos_has() {
     wm.handle_action(&Action::SystemMenu);
     assert!(rows(&wm).contains(&"Lock Screen [Super+Escape]".to_string()), "{:?}", rows(&wm));
     assert!(rows(&wm).contains(&"Log Out…".to_string()), "a row shows keys bound to nothing of its own: {:?}", rows(&wm));
+}
+
+const KEY_RIGHTMETA: u32 = 126;
+const KEY_LEFTSHIFT: u32 = 42;
+
+// Super bound alone opens Tux's menu as it is let go, its first row chosen,
+// and again closes it, the menu or the question one of its rows asks. Either
+// Super does. It does nothing where another key or a button came between,
+// where a key or a button was held as it went down, under the lock, over the
+// run prompt or with another menu open.
+#[test]
+fn super_alone_opens_tuxs_menu_and_again_closes_it() {
+    let mut cfg = Config::default();
+    cfg.keybinds = vec![bind(&[], "Super", "system_menu"), bind(&["Super"], "r", "run_prompt"), bind(&["Super"], "Right", "view_next_tag")];
+    let (mut display, mut wm) = headless_wm_with(cfg);
+    wm.seat.add_pointer();
+    let systemctl = Systemctl::stand_in(&mut wm);
+
+    press(&mut wm, KEY_LEFTMETA);
+    assert!(wm.menu.is_none(), "Super bound alone acted as it went down");
+    release(&mut wm, KEY_LEFTMETA);
+    let open = wm.menu.as_ref().expect("Super let go by itself opened no menu");
+    assert_eq!(open.kind, Kind::System);
+    assert_eq!(open.menu.selected, Some(0), "Super opened the menu with no row chosen");
+    chord(&mut wm, &[KEY_LEFTMETA]);
+    assert!(wm.menu.is_none(), "Super again left Tux's menu open");
+
+    // The right Super as the left, and the question a row asks as the menu.
+    chord(&mut wm, &[KEY_RIGHTMETA]);
+    down_to(&mut wm, "Shut Down…");
+    chord(&mut wm, &[KEY_ENTER]);
+    assert_eq!(rows(&wm), ["Shut Down", "Cancel"]);
+    chord(&mut wm, &[KEY_RIGHTMETA]);
+    assert!(wm.menu.is_none(), "Super left the question Shut Down… asks open");
+    let asked = systemctl.asked(0);
+    assert!(asked.is_empty(), "Super answered the question: {asked:?}");
+
+    // A key between, bound with Super or not.
+    chord(&mut wm, &[KEY_LEFTMETA, KEY_ARROW_RIGHT]);
+    assert_eq!(wm.active_tags[0], 1, "Super+Right did not act");
+    assert!(wm.menu.is_none(), "Super let go after Super+Right opened the menu");
+    chord(&mut wm, &[KEY_LEFTMETA, evdev('x')]);
+    assert!(wm.menu.is_none(), "Super let go after Super+X opened the menu");
+
+    // A key held as Super goes down, a letter or another modifier.
+    for held in [evdev('w'), KEY_LEFTSHIFT] {
+        press(&mut wm, held);
+        chord(&mut wm, &[KEY_LEFTMETA]);
+        release(&mut wm, held);
+        assert!(wm.menu.is_none(), "Super pressed over key {held} opened the menu");
+    }
+
+    // A button between, as a Super drag's is, or held as Super goes down.
+    // The pointer moving is none.
+    press(&mut wm, KEY_LEFTMETA);
+    left_click(&mut wm, 900, 500);
+    release(&mut wm, KEY_LEFTMETA);
+    assert!(wm.menu.is_none(), "Super let go after a click opened the menu");
+    click(&mut wm, BTN_LEFT, true);
+    chord(&mut wm, &[KEY_LEFTMETA]);
+    click(&mut wm, BTN_LEFT, false);
+    assert!(wm.menu.is_none(), "Super pressed over a held button opened the menu");
+    press(&mut wm, KEY_LEFTMETA);
+    pointer_at(&mut wm, 800, 400);
+    release(&mut wm, KEY_LEFTMETA);
+    assert!(wm.menu.is_some(), "the pointer moving under Super kept the menu shut");
+    chord(&mut wm, &[KEY_ESC]);
+
+    // Under the lock, come before Super went down or while it was held.
+    press(&mut wm, KEY_LEFTMETA);
+    wm.lock_active = true;
+    release(&mut wm, KEY_LEFTMETA);
+    chord(&mut wm, &[KEY_LEFTMETA]);
+    wm.lock_active = false;
+    assert!(wm.menu.is_none(), "Super opened the menu under the lock");
+
+    // Over the run prompt, which takes every key.
+    chord(&mut wm, &[KEY_LEFTMETA, evdev('r')]);
+    assert!(wm.prompt.is_some(), "Super+R opened no prompt");
+    chord(&mut wm, &[KEY_LEFTMETA]);
+    assert!(wm.menu.is_none() && wm.prompt.is_some(), "Super over the run prompt opened the menu or closed the prompt");
+    chord(&mut wm, &[KEY_ESC]);
+
+    // Another menu open is not Super's to close, nor to open Tux's over.
+    let _window = Toplevel::map(&mut display, &mut wm);
+    wm.open_tag_menu(0);
+    chord(&mut wm, &[KEY_LEFTMETA]);
+    assert_eq!(wm.menu.as_ref().map(|open| open.kind), Some(Kind::Tag), "Super closed a tag's menu or opened Tux's over it");
 }
 
 // A click on Tux opens his menu with no row chosen; the pointer over a row
@@ -1825,58 +2166,23 @@ fn force_quit_kills_the_process_behind_the_focused_window() {
     }
 }
 
-// Settings… opens the config in the editor [session] names, else $VISUAL's,
-// else $EDITOR's, else the first of a few found on the PATH; in the terminal
-// [session] names, else $TERMINAL's, else kitty. With no editor anywhere it
-// says so.
+// Settings… brings the window of DEMIURGE Settings that is there already
+// forward, from another tag and from under a minimize, and starts no second.
 #[test]
-fn settings_opens_the_config_in_the_editor_named_or_found() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
-    let quoted = format!("'{}'", config.display());
-    let with = |session: &Session, vars: &[(&str, &str)]| {
-        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        settings_command(session, &|name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()), &config)
-    };
-    let command = |vars: &[(&str, &str)]| with(&Session::default(), vars);
-    assert_eq!(command(&[("VISUAL", "hx"), ("EDITOR", "vim"), ("TERMINAL", "foot")]).unwrap(), format!("foot -e hx {quoted}"));
-    assert_eq!(command(&[("VISUAL", " "), ("EDITOR", "vim")]).unwrap(), format!("kitty -e vim {quoted}"));
-    let named = Session { terminal: "alacritty".into(), editor: "nvim -p".into(), ..Default::default() };
-    assert_eq!(with(&named, &[("VISUAL", "hx"), ("TERMINAL", "foot")]).unwrap(), format!("alacritty -e nvim -p {quoted}"), "[session] does not come first");
-
-    let bin = dir.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    let path = bin.to_str().unwrap();
-    assert_eq!(command(&[("PATH", path)]).unwrap_err(), "no editor found, name one as [session] editor");
-    std::fs::write(bin.join("nano"), "").unwrap();
-    assert_eq!(command(&[("PATH", path)]).unwrap(), format!("kitty -e nano {quoted}"));
-    std::fs::write(bin.join("vim"), "").unwrap();
-    assert_eq!(command(&[("PATH", path)]).unwrap(), format!("kitty -e vim {quoted}"));
-
-    let odd = dir.path().join("it's").join("config.toml");
-    let line = settings_command(&Session::default(), &|name| (name == "EDITOR").then(|| "vim".to_string()), &odd).unwrap();
-    assert!(line.ends_with("it'\\''s/config.toml'"), "a quote in the path is not kept from the shell: {line}");
-}
-
-// The config Settings… opens is the user's own: Made from the system's when
-// the user has none, left alone when there is one, and not made at all where
-// the system has none either.
-#[test]
-fn settings_makes_the_users_config_from_the_systems() {
-    let dir = tempfile::tempdir().unwrap();
-    let user = dir.path().join("user.toml");
-    let system = dir.path().join("system.toml");
-    let paths = Paths { config_file: user.clone(), system_files: vec![dir.path().join("none.toml"), system.clone()] };
-    seed_config(&paths).unwrap();
-    assert!(!user.exists(), "a config was made from nothing");
-
-    std::fs::write(&system, "[bar]\nheight = 40\n").unwrap();
-    seed_config(&paths).unwrap();
-    assert_eq!(std::fs::read_to_string(&user).unwrap(), "[bar]\nheight = 40\n");
-
-    std::fs::write(&user, "[bar]\nheight = 22\n").unwrap();
-    seed_config(&paths).unwrap();
-    assert_eq!(std::fs::read_to_string(&user).unwrap(), "[bar]\nheight = 22\n", "the user's config was written over");
+fn settings_brings_its_window_forward() {
+    let (mut display, mut wm) = headless_wm();
+    wm.seat.add_pointer();
+    let settings = Toplevel::map_from(&mut display, &mut wm, Some("demiurge-settings"), None);
+    let id = wm.clients[0].id;
+    wm.minimize(id);
+    wm.view_tag(1);
+    let other = Toplevel::map_from(&mut display, &mut wm, Some("other"), None);
+    assert_ne!(wm.focused, Some(id));
+    click_tux(&mut wm);
+    click_row(&mut wm, "Settings…");
+    assert_eq!((wm.active_tags[0], wm.focused), (0, Some(id)), "the window was not brought forward");
+    assert!(!wm.clients.iter().any(|c| c.id == id && c.minimized), "the window is still minimized");
+    drop((settings, other));
 }
 
 // The system menu is the config's: [[system_menu]]'s rows, each running its
@@ -1934,42 +2240,34 @@ fn the_system_menu_is_the_one_the_config_lists() {
 
 // Under the lock a press is the lock's alone: It reaches neither the bar,
 // its logo or a tag, nor a title bar's lights, and Super with a button moves
-// no window. The same presses act once the session is unlocked.
+// no window. Each acts once the session is unlocked.
 #[test]
 fn no_press_reaches_the_bar_or_a_window_under_the_lock() {
-    use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
-    let mut cfg = Config::default();
-    cfg.general.title_bars = true;
-    let (mut display, mut wm) = headless_wm_with(cfg);
-    wm.seat.add_pointer();
-    let top = Toplevel::map(&mut display, &mut wm);
-    wm.clients[0].toplevel.xdg().unwrap().with_pending_state(|s| s.decoration_mode = Some(Mode::ServerSide));
-    top.ask(Request::Geometry(400, 300));
-    assert!(pump_until(&mut display, &mut wm, |wm| geometry(wm).2 == 400), "the window's size never reached the Wm");
+    let (_display, mut wm, _top) = titled_window();
     let (x, y, w, h) = geometry(&wm);
     let tag = (wm.cells.tags[1].0 + wm.cells.tags[1].1) / 2;
-    let presses = |wm: &mut Wm| {
-        left_click(wm, tag, 5);
-        click_tux(wm);
-        left_click(wm, x + 38, y + 15);
-        pointer_at(wm, x + 200, y + 150);
-        wm.key((KEY_LEFTMETA + 8).into(), KeyState::Pressed, 0);
-        click(wm, BTN_LEFT, true);
-        pointer_at(wm, x + 260, y + 190);
-        click(wm, BTN_LEFT, false);
-        wm.key((KEY_LEFTMETA + 8).into(), KeyState::Released, 0);
-    };
+    let (from, to) = ((x + 200, y + 150), (x + 260, y + 190));
 
     wm.lock_active = true;
-    presses(&mut wm);
+    left_click(&mut wm, tag, 5);
     assert_eq!(wm.active_tags[0], 0, "a press on a tag under the lock brought it into view");
+    click_tux(&mut wm);
     assert!(wm.menu.is_none(), "a press on the logo under the lock opened its menu");
+    left_click(&mut wm, x + 38, y + 15);
     assert!(!wm.clients[0].minimized, "a press on a title bar's light under the lock minimized its window");
+    super_drag(&mut wm, from, to);
     assert_eq!(geometry(&wm), (x, y, w, h), "Super and a button under the lock moved a window");
 
     wm.lock_active = false;
-    presses(&mut wm);
-    assert_eq!(wm.active_tags[0], 1, "the presses miss the bar: the test proves nothing");
+    super_drag(&mut wm, from, to);
+    assert_eq!(geometry(&wm), (x + 60, y + 40, w, h));
+    left_click(&mut wm, x + 60 + 38, y + 40 + 15);
+    assert!(wm.clients[0].minimized);
+    click_tux(&mut wm);
+    assert!(wm.menu.is_some());
+    chord(&mut wm, &[KEY_ESC]);
+    left_click(&mut wm, tag, 5);
+    assert_eq!(wm.active_tags[0], 1);
 }
 
 // What a window's surfaces were last told to render at.
@@ -2002,19 +2300,7 @@ fn each_monitor_supersamples_as_its_display_entry_asks() {
     assert_eq!(told_scale(&wm, 0), Some(2.0), "a window is not told its monitor's multiplier");
 
     let first = wm.outputs[0].clone();
-    let second = Output::new(
-        "side-1".to_string(),
-        PhysicalProperties {
-            size: (0, 0).into(),
-            subpixel: Subpixel::Unknown,
-            make: "DEMIURGE".to_string(),
-            model: "test".to_string(),
-            serial_number: String::new(),
-        },
-    );
-    second.change_current_state(Some(Mode { size: (1024, 768).into(), refresh: 60_000 }), None, None, Some((1280, 0).into()));
-    wm.set_monitors(&[first.clone(), second]);
-    assert_eq!(wm.active_tags, vec![0, 1]);
+    second_monitor(&mut wm);
     assert_eq!(wm.sampling_of(0), Sampling { multiplier: 2.0, nearest: false }, "the first monitor's pass changed as a second was lit");
     assert_eq!(wm.sampling_of(1), Sampling { multiplier: 1.5, nearest: true }, "the second monitor does not take its own entry's");
     assert_eq!(wm.sampling_of(2), Sampling::default(), "a monitor that is not there has a pass");
@@ -2152,6 +2438,32 @@ fn a_popup_opens_at_its_anchor_under_a_title_bar() {
     assert_eq!(anchored(&wm), Some((50, 60 + bar)), "a popup under a title bar is not at its anchor in the window");
 }
 
+// A menu its client closes, as one that a key picks a row of, takes none of
+// the pointer's motion with it: The next, which may be the only one before
+// a press, moves the pointer.
+#[test]
+fn a_menu_its_client_closes_takes_no_motion_with_it() {
+    let (mut display, mut wm) = headless_wm();
+    let pointer = wm.seat.add_pointer();
+    let top = Toplevel::map(&mut display, &mut wm);
+    top.ask(Request::Geometry(400, 300));
+    assert!(pump_until(&mut display, &mut wm, |wm| geometry(wm).2 == 400), "the window's size never reached the Wm");
+    let (x, y, ..) = geometry(&wm);
+    pointer_at(&mut wm, x + 10, y + 10);
+
+    top.ask(Request::Menu(50, 60));
+    assert!(pump_until(&mut display, &mut wm, |wm| pointer.is_grabbed() && !wm.clients[0].popups().is_empty()), "the menu took no pointer");
+    // Closed, and the window committed again without it.
+    top.ask(Request::ClosePopups);
+    top.ask(Request::Geometry(400, 320));
+    assert!(pump_until(&mut display, &mut wm, |wm| geometry(wm).3 == 320), "the window's next size never reached the Wm");
+    assert!(wm.clients[0].popups().is_empty(), "the menu never closed");
+
+    pointer_at(&mut wm, x + 200, y + 100);
+    assert_eq!(pointer.current_location(), (f64::from(x + 200), f64::from(y + 100)).into(), "the pointer is not where it was moved to");
+    assert!(!pointer.is_grabbed(), "the menu that is gone still holds the pointer");
+}
+
 // What a window is told of itself, as its configure's states will say.
 fn told_state(wm: &Wm, i: usize, state: server_toplevel::State) -> bool {
     wm.clients[i].toplevel.xdg().expect("an xdg toplevel").with_pending_state(|pending| pending.states.contains(state))
@@ -2194,11 +2506,8 @@ fn a_window_is_told_whether_it_is_a_tile() {
     // Dragged out of its tile with Super, it floats, and is told so; while
     // Super's other button resizes it, it is told that too.
     let (x, y, _, _) = geometry(&wm);
-    pointer_at(&mut wm, x + 20, y + 20);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Pressed, 0);
-    click(&mut wm, BTN_LEFT, true);
-    pointer_at(&mut wm, x + 60, y + 60);
-    click(&mut wm, BTN_LEFT, false);
+    press(&mut wm, KEY_LEFTMETA);
+    drag(&mut wm, BTN_LEFT, (x + 20, y + 20), (x + 60, y + 60));
     assert!(wm.clients[0].floating && !tiled(&wm, 0), "a window dragged out of its tile is told it is tiled");
     assert!(tiled(&wm, 1), "the window left in the tiles is told it floats");
 
@@ -2207,7 +2516,7 @@ fn a_window_is_told_whether_it_is_a_tile() {
     pointer_at(&mut wm, x + 90, y + 90);
     assert!(told_state(&wm, 0, State::Resizing), "a window being resized is not told so");
     click(&mut wm, BTN_RIGHT, false);
-    wm.key((KEY_LEFTMETA + 8).into(), KeyState::Released, 0);
+    release(&mut wm, KEY_LEFTMETA);
     assert!(!told_state(&wm, 0, State::Resizing), "a window is told it is being resized once the button is let go");
 }
 

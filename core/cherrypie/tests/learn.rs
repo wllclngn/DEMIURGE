@@ -1,4 +1,5 @@
 use std::fs;
+use std::process::Command;
 
 use cherrypie::config;
 use cherrypie::learn;
@@ -24,6 +25,14 @@ fn learned_rule_escapes_regex_metacharacters() {
 
     let quoted = learn::compile(&learn::rule_text("it's (beta)", "2026-10-16")).unwrap();
     assert!(matches_class(&quoted, "it's (beta)"));
+}
+
+// A learned rule is dated by the clock the user reads, which `date` tells.
+#[test]
+fn a_learned_rule_carries_the_local_date() {
+    let date = || String::from_utf8(Command::new("date").arg("+%F").output().unwrap().stdout).unwrap();
+    let (before, today, after) = (date(), learn::today(), date());
+    assert!([before.trim(), after.trim()].contains(&today.as_str()), "{today} between {before} and {after}");
 }
 
 #[test]

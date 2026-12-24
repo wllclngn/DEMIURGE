@@ -12,7 +12,25 @@ fn url_encode_decode_roundtrip() {
     let enc = url_encode(p);
     assert!(!enc.contains(' '), "spaces must be percent-encoded");
     assert!(enc.contains('/'), "slashes stay literal");
-    assert_eq!(url_decode(&enc), p);
+    assert_eq!(url_decode(&enc), Path::new(p));
+}
+
+// An escape is a % and two digits in either case; any other % is itself,
+// whatever letter follows it.
+#[test]
+fn a_percent_that_begins_no_escape_is_itself() {
+    for (text, path) in [
+        ("%41%5a%5A", "AZZ"),
+        ("a%20", "a "),
+        ("100%", "100%"),
+        ("%4", "%4"),
+        ("%4g", "%4g"),
+        ("%+1", "%+1"),
+        ("%aé", "%aé"),
+        ("%日", "%日"),
+    ] {
+        assert_eq!(url_decode(text), Path::new(path), "{text}");
+    }
 }
 
 // The trash on the file's own filesystem: The file under files/, its info
@@ -39,13 +57,13 @@ fn the_trash_takes_a_file_and_records_where_it_was() {
     assert!(!file.exists(), "the trashed file is still there");
     assert_eq!(std::fs::read(home.join("files/a b.txt")).unwrap(), b"one");
     assert!(!recorded("a b.txt.trashinfo").contains(' '), "the path is not escaped");
-    assert_eq!(url_decode(&recorded("a b.txt.trashinfo")), was.to_string_lossy());
+    assert_eq!(url_decode(&recorded("a b.txt.trashinfo")), was);
 
     std::fs::write(&file, b"two").unwrap();
     trash_into(&file, &home, 1000).unwrap();
     assert_eq!(std::fs::read(home.join("files/a b.txt")).unwrap(), b"one", "the first one trashed was written over");
     assert_eq!(std::fs::read(home.join("files/a b.txt.1")).unwrap(), b"two");
-    assert_eq!(url_decode(&recorded("a b.txt.1.trashinfo")), was.to_string_lossy());
+    assert_eq!(url_decode(&recorded("a b.txt.1.trashinfo")), was);
 
     let (target, link) = (dir.join("target"), dir.join("link"));
     std::fs::write(&target, b"kept").unwrap();

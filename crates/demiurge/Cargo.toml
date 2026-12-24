@@ -55,6 +55,9 @@ pango = "0.20"
 libc = "0.2"
 # The cursor theme's images, for the cursor the compositor draws.
 xcursor = "0.3"
+# logind on the system bus, as GNOSIS reaches udisks2: The machine's sleep
+# and its idle inhibitors.
+zbus = "4"
 
 [dev-dependencies]
 # Test harness drives demiurge as a Wayland client. wayland-client

@@ -12,6 +12,7 @@
 //   dsr.rs      Dynamic Super Resolution
 //   gamma.rs    wlr-gamma-control, a client's gamma ramps on a CRTC
 //   keys.rs     keybind compilation and spawning
+//   logind.rs   logind: the machine's sleep, and idleness held off
 //   policy.rs   cherrypie's window-policy API, where new windows go
 //   xwm.rs      XWayland
 //
@@ -37,6 +38,7 @@ pub mod input;
 pub mod keys;
 pub mod layer;
 pub mod lock;
+pub mod logind;
 pub mod menu;
 pub mod policy;
 pub mod reload;
@@ -118,7 +120,7 @@ fn parse_args(name: &str) -> Result<(Option<PathBuf>, bool), ExitCode> {
                 return Err(ExitCode::SUCCESS);
             }
             "-h" | "--help" => {
-                println!("usage: {name} [-c config.toml] [--check-config] [-v] [-h]");
+                println!("usage: {name} [-c settings.toml] [--check-config] [-v] [-h]");
                 return Err(ExitCode::SUCCESS);
             }
             other => {
@@ -143,7 +145,8 @@ pub fn run(kind: BackendKind) -> ExitCode {
         Ok(asked) => asked,
         Err(code) => return code,
     };
-    let paths = match config.map(config::Paths::with_config).map_or_else(config::Paths::init, Ok) {
+    let named = config.is_some();
+    let mut paths = match config.map(config::Paths::with_config).map_or_else(config::Paths::init, Ok) {
         Ok(paths) => paths,
         Err(e) => {
             eprintln!("[{name}] {e}");
@@ -176,6 +179,18 @@ pub fn run(kind: BackendKind) -> ExitCode {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
+
+    // The user's own config under v0.10.0's name takes its new one here,
+    // before anything reads or watches it. One `-c` names stays as it is,
+    // and so does the one a compositor in a window finds: The session it
+    // is a window of may be v0.10.0's, running on that file.
+    if !named && matches!(kind, BackendKind::Screen) {
+        match paths.carry() {
+            Ok(true) => tracing::info!(path = %paths.config_file.display(), "config carried from config.toml"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("{}", e),
+        }
+    }
 
     match start(kind, paths) {
         Ok(()) => ExitCode::SUCCESS,
@@ -274,7 +289,7 @@ fn start(kind: BackendKind, paths: config::Paths) -> Result<(), Box<dyn std::err
 
     // [input.keyboard] feeds smithay's XkbConfig. Empty strings and an
     // empty options list leave xkbcommon's defaults (XKB_DEFAULT_*) in
-    // place, matching the X11 path's "empty = don't override".
+    // place.
     let options = (!cfg.input.keyboard.options.is_empty()).then(|| cfg.input.keyboard.options.join(","));
     let xkb = XkbConfig {
         rules: "",
@@ -329,7 +344,7 @@ fn start(kind: BackendKind, paths: config::Paths) -> Result<(), Box<dyn std::err
     let (notices, notified) = smithay::reexports::calloop::channel::channel();
     handle.insert_source(notified, |event, _, wm| {
         if let smithay::reexports::calloop::channel::Event::Msg(text) = event {
-            wm.notify(text);
+            wm.noticed(text);
         }
     })?;
     wm.runtime = Some(Runtime {
@@ -346,6 +361,10 @@ fn start(kind: BackendKind, paths: config::Paths) -> Result<(), Box<dyn std::err
         fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState::new::<Wm>(&dh),
         text_input: smithay::wayland::text_input::TextInputManagerState::new::<Wm>(&dh),
         decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Wm>(&dh),
+        kde_decorations: smithay::wayland::shell::kde::decoration::KdeDecorationState::new::<Wm>(
+            &dh,
+            smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server,
+        ),
         input_method: smithay::wayland::input_method::InputMethodManagerState::new::<Wm, _>(&dh, |_| true),
         fifo: FifoManagerState::new::<Wm>(&dh),
         commit_timing: CommitTimingManagerState::new::<Wm>(&dh),
@@ -375,7 +394,7 @@ fn start(kind: BackendKind, paths: config::Paths) -> Result<(), Box<dyn std::err
     let socket_name = socket.socket_name().to_string_lossy().into_owned();
     tracing::info!(socket = %socket_name, "wayland socket ready");
     let mut accept = dh.clone();
-    handle.insert_source(socket, move |stream, _, _| {
+    let listening = handle.insert_source(socket, move |stream, _, _| {
         let state = ClientState::of(&stream);
         if let Err(e) = accept.insert_client(stream, Arc::new(state)) {
             tracing::warn!(error = %e, "insert_client failed");
@@ -391,19 +410,22 @@ fn start(kind: BackendKind, paths: config::Paths) -> Result<(), Box<dyn std::err
     })?;
     let mut env = vec![("WAYLAND_DISPLAY", socket_name.clone())];
     // XWayland's X11 apps get DEMIURGE's settings through XSETTINGS, as
-    // the config stands once XWayland is up.
+    // the config stands once XWayland is up: Its window manager's manager,
+    // which holds none yet, is given them.
     let attach = move |wm: &mut Wm, x11, display| {
         wm.xwm = Some(x11);
         wm.x11_reader = xwm::X11Reader::connect(display)
             .map_err(|e| tracing::warn!(error = %e, "no reader connection to XWayland"))
             .ok();
-        wm.xsettings_dpi = wm.xft_dpi();
-        wm.xsettings = xsettings::XSettings::serve(display, &wm.xsettings_values.serialize(wm.xsettings_dpi, wm.xsettings_serial))
-            .map_err(|e| tracing::warn!(error = %e, "no XSETTINGS on XWayland"))
-            .ok();
+        wm.xsettings_given.clear();
+        wm.publish_xsettings();
     };
+    let mut xwayland = None;
     match xwm::spawn_xwayland(&dh, handle.clone(), attach) {
-        Ok(Some(display)) => env.push(("DISPLAY", format!(":{}", display))),
+        Ok(Some((display, source))) => {
+            env.push(("DISPLAY", format!(":{}", display)));
+            xwayland = Some(source);
+        }
         Ok(None) => {}
         Err(e) => tracing::warn!(error = %e, "spawn_xwayland"),
     }
@@ -454,15 +476,29 @@ fn start(kind: BackendKind, paths: config::Paths) -> Result<(), Box<dyn std::err
     // The bar's clock ticks on each second of the wall clock, the wait
     // taken from the wall clock every tick so no lateness carries over, and
     // the bar is drawn only when the time it shows changed. A config with
-    // no bar may be saved with one.
+    // no bar may be saved with one. What waits on a frame where none is
+    // drawn is seen to beside it.
     handle.insert_source(Timer::from_duration(clock::until_next_second()), |_, _, wm| {
         if wm.bar_height > 0 && wm.runtime.as_mut().is_some_and(|rt| rt.bar.tick_clock()) {
             wm.queue_redraw();
         }
+        wm.go_on_without_frames();
         TimeoutAction::ToDuration(clock::until_next_second())
     })?;
     // The config's directory is watched for a save from here on.
     wm.watch_config();
+    // logind is followed by the session on the real screen: The machine's
+    // sleep waits for the lock, and a program holding idleness off holds
+    // the idle lock off. The test window is no session.
+    if matches!(kind, BackendKind::Screen) {
+        let (said, heard) = smithay::reexports::calloop::channel::channel();
+        handle.insert_source(heard, |event, _, wm| {
+            if let smithay::reexports::calloop::channel::Event::Msg(heard) = event {
+                wm.heard(heard);
+            }
+        })?;
+        logind::follow(said);
+    }
 
     wm.queue_redraw();
     while wm.running {
@@ -472,10 +508,21 @@ fn start(kind: BackendKind, paths: config::Paths) -> Result<(), Box<dyn std::err
         }
     }
     tracing::info!("quit requested");
+    // The monitors stay lit on the last frame, for the greeter or the next
+    // session to draw over.
+    if let Some(rt) = wm.runtime.as_mut() {
+        rt.backend.leave_lit();
+    }
     // The session's programs are told to stop.
     demiurge_core::spawn::quit_children();
     if let Some(Err(e)) = session.map(Session::end) {
         tracing::warn!("session: {}", e);
+    }
+    // The session's sockets go with it, Wayland's and X11's, each file its
+    // source's. They are taken out of the loop by hand, since smithay's X11
+    // window manager keeps the loop inside itself, which no drop ends.
+    for source in [Some(listening), xwayland].into_iter().flatten() {
+        handle.remove(source);
     }
     Ok(())
 }

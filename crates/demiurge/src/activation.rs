@@ -32,6 +32,20 @@ impl Wm {
         let surface = focus.wl_surface()?;
         dh.get_client(surface.id()).ok().map(|c| c.id())
     }
+
+    // Window `id` brought forward: Its tag in view, the window back where
+    // it was minimized, and the keyboard its own.
+    pub(crate) fn bring_forward(&mut self, id: u64) {
+        let Some(tag) = self.clients.iter().find(|c| c.id == id).map(|c| c.tag) else {
+            return;
+        };
+        if !self.active_tags.contains(&tag) {
+            self.view_tag(tag);
+        }
+        self.restore(id);
+        self.focus_client(id);
+        self.queue_redraw();
+    }
 }
 
 impl XdgActivationHandler for Wm {
@@ -53,24 +67,10 @@ impl XdgActivationHandler for Wm {
         if self.locked() {
             return;
         }
-        let Some((id, tag)) = self
-            .clients
-            .iter()
-            .find(|c| c.toplevel.wl_surface().as_ref() == Some(&surface))
-            .map(|c| (c.id, c.tag))
-        else {
+        let Some(id) = self.clients.iter().find(|c| c.toplevel.wl_surface().as_ref() == Some(&surface)).map(|c| c.id) else {
             return;
         };
-        if !data.user_data.get::<Good>().is_some_and(|good| good.0) {
-            self.mark_urgent(id);
-            return;
-        }
-        if !self.active_tags.contains(&tag) {
-            self.view_tag(tag);
-        }
-        self.restore(id);
-        self.focus_client(id);
-        self.queue_redraw();
+        if data.user_data.get::<Good>().is_some_and(|good| good.0) { self.bring_forward(id) } else { self.mark_urgent(id) }
     }
 }
 

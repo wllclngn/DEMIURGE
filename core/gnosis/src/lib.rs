@@ -31,16 +31,18 @@
 //   svg         -- an SVG drawn by the system's librsvg
 //   thumbs      -- freedesktop image thumbnails, and the pictures of them
 //                  the view draws
-//   ops         -- copies, moves, the trash and deletion, each landing whole
-//                  or not at all
+//   ops         -- copies, moves, the trash, deletion and extraction, each
+//                  landing whole or not at all
+//   archive     -- an archive unpacked into a folder, read by the system's
+//                  libarchive and written here
 //   fs          -- the trash, renames, new folders and file URIs
 //   clip        -- files on the system's clipboard, offered and read
 //   sublimation -- the sort and search core's C interface
 //   view        -- the window's contents, drawn from a snapshot, and the
 //                  request each key and press is
-//   wake        -- a descriptor a thread rings for the one waiting on it
 //   cli         -- the command line
 
+pub mod archive;
 pub mod back;
 pub mod cli;
 pub mod clip;
@@ -58,4 +60,3 @@ pub mod svg;
 pub mod thumbs;
 pub mod view;
 mod latin;
-mod wake;

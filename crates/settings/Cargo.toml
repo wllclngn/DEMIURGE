@@ -1,0 +1,15 @@
+[package]
+name = "demiurge-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "demiurge-settings"
+path = "src/main.rs"
+
+[dependencies]
+settings-core = { path = "../../core/settings" }
+demiurge-core = { path = "../../core/demiurge" }
+demiurge-client = { path = "../client" }
+cairo-rs = { version = "0.20", features = ["png"] }

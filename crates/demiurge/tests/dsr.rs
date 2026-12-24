@@ -9,211 +9,60 @@
 
 mod common;
 
-use std::io::Write;
-use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use common::Demiurge;
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use common::client::{Client, Heard, Window, pick};
+use wayland_client::protocol::wl_surface;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
 
-#[derive(Default)]
-struct ScaleState {
-    // wl_surface.preferred_buffer_scale, as last sent.
-    buffer_scale: Option<i32>,
-    // wp_fractional_scale_v1.preferred_scale, in 120ths.
-    fractional: Option<u32>,
+const DSR: &str = "[[display]]\nmatch = \"\"\ndsr_multiplier = 2.0\n";
+
+// The buffer scale a surface was last told to render at.
+fn buffer_scale(heard: &Heard) -> Option<i32> {
+    heard.last(0, pick!(wl_surface::Event::PreferredBufferScale { factor } => *factor))
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for ScaleState {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as wayland_client::Proxy>::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlSurface, ()> for ScaleState {
-    fn event(state: &mut Self, _: &WlSurface, event: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_surface::Event::PreferredBufferScale { factor } = event {
-            state.buffer_scale = Some(factor);
-        }
-    }
-}
-
-impl Dispatch<WpFractionalScaleV1, ()> for ScaleState {
-    fn event(
-        state: &mut Self,
-        _: &WpFractionalScaleV1,
-        event: wp_fractional_scale_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            state.fractional = Some(scale);
-        }
-    }
-}
-
-delegate_noop!(ScaleState: ignore WlCompositor);
-delegate_noop!(ScaleState: ignore WpFractionalScaleManagerV1);
-
-// A new surface, and what the compositor tells it of its scale.
-fn told(demiurge: &Demiurge) -> ScaleState {
-    let conn = demiurge.connect();
-    let (globals, mut queue): (_, EventQueue<ScaleState>) = registry_queue_init(&conn).expect("registry_queue_init");
-    let qh = queue.handle();
-    let compositor: WlCompositor = globals.bind(&qh, 6..=6, ()).expect("bind wl_compositor v6");
-    let fractional: WpFractionalScaleManagerV1 = globals.bind(&qh, 1..=1, ()).expect("bind wp_fractional_scale_manager_v1");
-    let surface = compositor.create_surface(&qh, ());
-    let _scale = fractional.get_fractional_scale(&surface, &qh, ());
-    let mut state = ScaleState::default();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while state.fractional.is_none() {
-        assert!(Instant::now() < deadline, "no preferred fractional scale came");
-        queue.roundtrip(&mut state).expect("roundtrip");
-    }
+// What a new surface is told of its scale under `config`: The buffer scale,
+// and the fractional one in 120ths.
+fn told(config: &str) -> (Option<i32>, u32) {
+    let demiurge = Demiurge::with_config(config);
+    let mut client = Client::of(&demiurge);
+    let surface = client.surface(0);
+    client.bind::<WpFractionalScaleManagerV1>(1..=1).get_fractional_scale(&surface, &client.qh, 0);
+    let scale = client.hears("a preferred fractional scale", 0, pick!(wp_fractional_scale_v1::Event::PreferredScale { scale } => *scale));
     // Anything else the compositor sends has come by the next round trip.
-    queue.roundtrip(&mut state).expect("roundtrip");
-    state
+    client.roundtrip();
+    (buffer_scale(&client.heard), scale)
 }
 
 #[test]
 fn surfaces_render_at_the_multiplier() {
-    let demiurge = Demiurge::with_config("[[display]]\nmatch = \"\"\ndsr_multiplier = 2.0\n");
-    let state = told(&demiurge);
-    assert_eq!(state.buffer_scale, Some(2), "the preferred buffer scale");
-    assert_eq!(state.fractional, Some(240), "the preferred fractional scale, in 120ths");
+    assert_eq!(told(DSR), (Some(2), 240));
 }
 
 #[test]
 fn a_fractional_multiplier_rounds_the_buffer_scale_up() {
-    let demiurge = Demiurge::with_config("[[display]]\nmatch = \"\"\ndsr_multiplier = 1.5\n");
-    let state = told(&demiurge);
-    assert_eq!(state.buffer_scale, Some(2), "the preferred buffer scale");
-    assert_eq!(state.fractional, Some(180), "the preferred fractional scale, in 120ths");
+    assert_eq!(told("[[display]]\nmatch = \"\"\ndsr_multiplier = 1.5\n"), (Some(2), 180));
 }
 
 #[test]
 fn without_dsr_surfaces_render_at_one() {
-    let demiurge = Demiurge::new();
-    let state = told(&demiurge);
-    assert!(matches!(state.buffer_scale, None | Some(1)), "the preferred buffer scale: {:?}", state.buffer_scale);
-    assert_eq!(state.fractional, Some(120), "the preferred fractional scale, in 120ths");
+    let (buffer, fractional) = told("");
+    assert!(matches!(buffer, None | Some(1)), "the preferred buffer scale: {buffer:?}");
+    assert_eq!(fractional, 120, "the preferred fractional scale, in 120ths");
 }
 
-// A fullscreen window, the frames drawn of it and the buffer scale it was
-// last told.
-#[derive(Default)]
-struct EdgeState {
-    size: Option<(i32, i32)>,
-    configured: bool,
-    frames: u32,
-    scale: Option<i32>,
-}
-
-impl Dispatch<WlRegistry, GlobalListContents> for EdgeState {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as wayland_client::Proxy>::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<XdgWmBase, ()> for EdgeState {
-    fn event(_: &mut Self, base: &XdgWmBase, event: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let xdg_wm_base::Event::Ping { serial } = event {
-            base.pong(serial);
-        }
-    }
-}
-
-impl Dispatch<XdgSurface, ()> for EdgeState {
-    fn event(state: &mut Self, surface: &XdgSurface, event: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let xdg_surface::Event::Configure { serial } = event {
-            surface.ack_configure(serial);
-            state.configured = true;
-        }
-    }
-}
-
-impl Dispatch<XdgToplevel, ()> for EdgeState {
-    fn event(state: &mut Self, _: &XdgToplevel, event: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let xdg_toplevel::Event::Configure { width, height, .. } = event {
-            if width > 0 && height > 0 {
-                state.size = Some((width, height));
-            }
-        }
-    }
-}
-
-impl Dispatch<WlCallback, ()> for EdgeState {
-    fn event(state: &mut Self, _: &WlCallback, event: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_callback::Event::Done { .. } = event {
-            state.frames += 1;
-        }
-    }
-}
-
-impl Dispatch<WlSurface, ()> for EdgeState {
-    fn event(state: &mut Self, _: &WlSurface, event: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_surface::Event::PreferredBufferScale { factor } = event {
-            state.scale = Some(factor);
-        }
-    }
-}
-
-delegate_noop!(EdgeState: ignore WlCompositor);
-delegate_noop!(EdgeState: ignore WlShm);
-delegate_noop!(EdgeState: ignore WlShmPool);
-delegate_noop!(EdgeState: ignore WlBuffer);
-
-fn pump(queue: &mut EventQueue<EdgeState>, state: &mut EdgeState, done: impl Fn(&EdgeState) -> bool, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done(state) {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        queue.roundtrip(state).expect("roundtrip");
-    }
-}
-
-// A fullscreen window on `demiurge`, configured: Its connection, its queue, what
-// it was told, and its surface.
-fn fullscreen(demiurge: &Demiurge) -> (Connection, EventQueue<EdgeState>, EdgeState, WlSurface, WlShm) {
-    let conn = demiurge.connect();
-    let (globals, mut queue): (_, EventQueue<EdgeState>) = registry_queue_init(&conn).expect("registry_queue_init");
-    let qh = queue.handle();
-    let compositor: WlCompositor = globals.bind(&qh, 6..=6, ()).expect("bind wl_compositor v6");
-    let wm_base: XdgWmBase = globals.bind(&qh, 1..=5, ()).expect("bind xdg_wm_base");
-    let shm: WlShm = globals.bind(&qh, 1..=1, ()).expect("bind wl_shm");
-    let surface = compositor.create_surface(&qh, ());
-    let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg.get_toplevel(&qh, ());
-    toplevel.set_fullscreen(None);
-    surface.commit();
-    let mut state = EdgeState::default();
-    pump(&mut queue, &mut state, |s| s.configured && s.size.is_some(), "a fullscreen configure");
-    (conn, queue, state, surface, shm)
+// A fullscreen window, configured, and its size.
+fn fullscreen(demiurge: &Demiurge) -> (Client, Window, (i32, i32)) {
+    let mut client = Client::of(demiurge);
+    let window = client.window(0);
+    window.toplevel.set_fullscreen(None);
+    window.surface.commit();
+    client.configured(0);
+    let size = client.sized(0);
+    (client, window, size)
 }
 
 // What the panel shows, a grey a pixel.
@@ -238,38 +87,21 @@ impl Panel {
 // of that size, downscaled 2:1 onto the panel under `config`.
 fn downscaled(config: &str, shade: impl Fn((i32, i32), (i32, i32)) -> u8) -> Panel {
     let demiurge = Demiurge::with_config(config);
-    let (conn, mut queue, mut state, surface, shm) = fullscreen(&demiurge);
-    let qh = queue.handle();
-    let (w, h) = state.size.expect("a size");
+    let (mut client, window, (w, h)) = fullscreen(&demiurge);
     let (bw, bh) = (w * 2, h * 2);
-    let mut memory = tempfile::tempfile().expect("buffer memory");
-    for y in 0..bh {
-        let row: Vec<u8> = (0..bw)
-            .flat_map(|x| {
-                let grey = shade((x, y), (bw, bh));
-                [grey, grey, grey, 255]
-            })
-            .collect();
-        memory.write_all(&row).expect("fill buffer memory");
-    }
-    let pool = shm.create_pool(memory.as_fd(), bw * bh * 4, &qh, ());
-    let buffer = pool.create_buffer(0, bw, bh, bw * 4, wl_shm::Format::Xrgb8888, &qh, ());
-    surface.set_buffer_scale(2);
-    surface.attach(Some(&buffer), 0, 0);
-    surface.damage_buffer(0, 0, bw, bh);
-    surface.frame(&qh, ());
-    surface.commit();
-    pump(&mut queue, &mut state, |s| s.frames >= 1, "the window drawn");
+    let places = (0..bh).flat_map(|y| (0..bw).map(move |x| (x, y)));
+    let pixels: Vec<u8> = places.flat_map(|at| [shade(at, (bw, bh)); 4]).collect();
+    window.surface.set_buffer_scale(2);
+    client.paint(&window, &client.picture((bw, bh), &pixels));
+    client.until("the window drawn", |heard| heard.frames() > 0);
 
-    let (mut shot, _) = demiurge_client::capture::desktop(&conn).expect("capture the output");
+    let (mut shot, _) = demiurge_client::capture::desktop(&client.conn).expect("capture the output");
     let stride = shot.stride() as usize;
     let data = shot.data().expect("the capture's pixels");
     let (w, h) = (w as usize, h as usize);
     let greys = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| data[y * stride + x * 4] as i32).collect();
     Panel { w, h, greys }
 }
-
-const DSR: &str = "[[display]]\nmatch = \"\"\ndsr_multiplier = 2.0\n";
 
 // An edge from 64 grey to 192 on an even buffer line. Bilinear gives 64 and
 // 192 on either side of it and nothing between; Lanczos-3's lobes ring
@@ -343,32 +175,28 @@ fn an_entry_asking_for_nearest_blends_nothing() {
     one_grey(middle(&panel.column(panel.w / 2)), "column");
 }
 
-// The frames a window is asked for in a second, each asked for as the one
-// before it comes: A fullscreen window with a buffer of its own size,
-// committed again for every frame callback.
-fn frames_in_a_second(config: &str) -> u32 {
+// The frames a window is asked for in a second, from what `once` names in the
+// log on, each asked for as the one before it comes: A fullscreen window with
+// a buffer of its own size, committed again for every frame callback.
+fn frames_in_a_second(config: &str, once: Option<&str>) -> usize {
     let demiurge = Demiurge::alone_with(config);
-    let (_conn, mut queue, mut state, surface, shm) = fullscreen(&demiurge);
-    let qh = queue.handle();
-    let (w, h) = state.size.expect("a size");
-    let mut memory = tempfile::tempfile().expect("buffer memory");
-    memory.write_all(&vec![128u8; (w * h * 4) as usize]).expect("fill buffer memory");
-    let pool = shm.create_pool(memory.as_fd(), w * h * 4, &qh, ());
-    let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, &qh, ());
-    surface.attach(Some(&buffer), 0, 0);
-    surface.frame(&qh, ());
-    surface.commit();
-    pump(&mut queue, &mut state, |s| s.frames >= 1, "the window drawn");
-
-    let (start, first) = (Instant::now(), state.frames);
-    while start.elapsed() < Duration::from_secs(1) {
-        let before = state.frames;
-        surface.damage_buffer(0, 0, w, h);
-        surface.frame(&qh, ());
-        surface.commit();
-        pump(&mut queue, &mut state, |s| s.frames > before, "the next frame");
+    let (mut client, window, (w, h)) = fullscreen(&demiurge);
+    client.paint(&window, &client.picture((w, h), &vec![128; (w * h * 4) as usize]));
+    client.until("the window drawn", |heard| heard.frames() > 0);
+    if let Some(said) = once {
+        demiurge.logged(said);
     }
-    state.frames - first
+
+    let already = client.heard.frames();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        let before = client.heard.frames();
+        window.surface.damage_buffer(0, 0, w, h);
+        window.surface.frame(&client.qh, 0);
+        window.surface.commit();
+        client.until("the next frame", |heard| heard.frames() > before);
+    }
+    client.heard.frames() - already
 }
 
 // A window under the pass is asked for its frames as the output shows
@@ -377,11 +205,20 @@ fn frames_in_a_second(config: &str) -> u32 {
 // own texture, and none was counted as on the output.
 #[test]
 fn a_window_under_the_pass_is_asked_for_frames_as_they_are_shown() {
-    let bare = frames_in_a_second("[general]\n");
-    let passed = frames_in_a_second(DSR);
+    let bare = frames_in_a_second("", None);
+    let passed = frames_in_a_second(DSR, None);
     eprintln!("frames asked for in a second: {bare} with no pass, {passed} under it");
     assert!(bare >= 4, "a window with no pass was asked for {bare} frames in a second");
     assert!(passed >= 4, "a window under the pass was asked for {passed} frames in a second, {bare} with no pass");
+}
+
+// A blanked monitor shows no window, and one under the pass is asked for a
+// frame a second then, as any window out of view is: What the pass drew last
+// was counted as shown for as long as the monitor was black.
+#[test]
+fn a_window_under_the_pass_is_asked_for_a_frame_a_second_once_blanked() {
+    let asked = frames_in_a_second(&format!("{DSR}\n[input.idle]\nscreensaver_seconds = 1\n"), Some("idle; blanking"));
+    assert!(asked <= 2, "a window on a black monitor was asked for {asked} frames in a second");
 }
 
 // A multiplier saved reaches the session it runs: A window open is told
@@ -390,12 +227,12 @@ fn a_window_under_the_pass_is_asked_for_frames_as_they_are_shown() {
 #[test]
 fn a_saved_multiplier_reaches_the_windows_open() {
     let demiurge = Demiurge::with_config("[general]\n");
-    let file = demiurge.runtime_dir().join(".config/demiurge/config.toml");
-    let (_conn, mut queue, mut state, _surface, _shm) = fullscreen(&demiurge);
-    assert!(matches!(state.scale, None | Some(1)), "a window with no DSR is told {:?}", state.scale);
+    let (mut client, _window, _) = fullscreen(&demiurge);
+    let bare = buffer_scale(&client.heard);
+    assert!(matches!(bare, None | Some(1)), "a window with no DSR is told {bare:?}");
 
-    std::fs::write(&file, DSR).unwrap();
-    pump(&mut queue, &mut state, |s| s.scale == Some(2), "the window told the multiplier a save brought");
-    std::fs::write(&file, "[general]\n").unwrap();
-    pump(&mut queue, &mut state, |s| s.scale == Some(1), "the window told the pass a save took away is gone");
+    demiurge.save(DSR);
+    client.until("the window told the multiplier a save brought", |heard| buffer_scale(heard) == Some(2));
+    demiurge.save("[general]\n");
+    client.until("the window told the pass a save took away is gone", |heard| buffer_scale(heard) == Some(1));
 }

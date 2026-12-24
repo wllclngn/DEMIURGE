@@ -34,39 +34,6 @@ fn parse_single_rule() {
 }
 
 #[test]
-fn parse_multiple_rules() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        class = "kitty"
-        workspace = 1
-
-        [[rule]]
-        class = "chromium"
-        workspace = 2
-        position = [0, 0]
-        size = [1920, 1080]
-
-        [[rule]]
-        title = ".*GIMP.*"
-        above = true
-        "#,
-    );
-
-    let cfg = config::load(&paths).unwrap();
-    assert_eq!(cfg.rule.len(), 3);
-}
-
-#[test]
-fn empty_rules_array() {
-    let (_dir, paths) = temp_config("rule = []");
-    let cfg = config::load(&paths).unwrap();
-    assert_eq!(cfg.rule.len(), 0);
-}
-
-// NEW MATCHERS
-
-#[test]
 fn parse_process_matcher() {
     let (_dir, paths) = temp_config(
         r#"
@@ -97,77 +64,6 @@ fn parse_type_matcher() {
     assert_eq!(cfg.rule[0].above, Some(true));
 }
 
-// POSITION VARIANTS
-
-#[test]
-fn parse_position_absolute() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        class = "test"
-        position = [100, 200]
-        "#,
-    );
-
-    let cfg = config::load(&paths).unwrap();
-    match cfg.rule[0].position {
-        Some(config::PositionValue::Absolute(coords)) => {
-            assert_eq!(coords, [100, 200]);
-        }
-        _ => panic!("expected Absolute position"),
-    }
-}
-
-#[test]
-fn parse_position_named() {
-    for name in &[
-        "center",
-        "top-left",
-        "top-right",
-        "bottom-left",
-        "bottom-right",
-        "left",
-        "right",
-        "top",
-        "bottom",
-    ] {
-        let (_dir, paths) = temp_config(&format!(
-            r#"
-            [[rule]]
-            class = "test"
-            position = "{}"
-            "#,
-            name
-        ));
-
-        let cfg = config::load(&paths).unwrap();
-        match &cfg.rule[0].position {
-            Some(config::PositionValue::Named(n)) => assert_eq!(n, name),
-            _ => panic!("expected Named position for '{}'", name),
-        }
-    }
-}
-
-#[test]
-fn parse_position_percentage() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        class = "test"
-        position = ["25%", "50%"]
-        "#,
-    );
-
-    let cfg = config::load(&paths).unwrap();
-    match &cfg.rule[0].position {
-        Some(config::PositionValue::Flexible(parts)) => {
-            assert_eq!(parts[0], "25%");
-            assert_eq!(parts[1], "50%");
-        }
-        _ => panic!("expected Flexible position"),
-    }
-}
-
 #[test]
 fn reject_invalid_position_name() {
     let (_dir, paths) = temp_config(
@@ -194,102 +90,6 @@ fn reject_invalid_position_percentage() {
 
     let err = config::load(&paths).unwrap_err();
     assert!(err.contains("invalid") || err.contains("percentage"), "got: {}", err);
-}
-
-// SIZE VARIANTS
-
-#[test]
-fn parse_size_absolute() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        class = "test"
-        size = [1920, 1080]
-        "#,
-    );
-
-    let cfg = config::load(&paths).unwrap();
-    match cfg.rule[0].size {
-        Some(config::SizeValue::Absolute(dims)) => assert_eq!(dims, [1920, 1080]),
-        _ => panic!("expected Absolute size"),
-    }
-}
-
-#[test]
-fn parse_size_percentage() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        class = "test"
-        size = ["50%", "100%"]
-        "#,
-    );
-
-    let cfg = config::load(&paths).unwrap();
-    match &cfg.rule[0].size {
-        Some(config::SizeValue::Flexible(parts)) => {
-            assert_eq!(parts[0], "50%");
-            assert_eq!(parts[1], "100%");
-        }
-        _ => panic!("expected Flexible size"),
-    }
-}
-
-// MONITOR VARIANTS
-
-#[test]
-fn parse_monitor_by_index() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        class = "test"
-        monitor = 2
-        "#,
-    );
-
-    let cfg = config::load(&paths).unwrap();
-    match cfg.rule[0].monitor {
-        Some(config::MonitorValue::Index(i)) => assert_eq!(i, 2),
-        _ => panic!("expected Index monitor"),
-    }
-}
-
-#[test]
-fn parse_monitor_by_name() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        class = "test"
-        monitor = "HDMI-1"
-        "#,
-    );
-
-    let cfg = config::load(&paths).unwrap();
-    match &cfg.rule[0].monitor {
-        Some(config::MonitorValue::Name(n)) => assert_eq!(n, "HDMI-1"),
-        _ => panic!("expected Name monitor"),
-    }
-}
-
-// NEW ACTIONS
-
-#[test]
-fn parse_all_new_actions() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        class = "test"
-        fullscreen = true
-        above = true
-        focus = true
-        "#,
-    );
-
-    let cfg = config::load(&paths).unwrap();
-    let r = &cfg.rule[0];
-    assert_eq!(r.fullscreen, Some(true));
-    assert_eq!(r.above, Some(true));
-    assert_eq!(r.focus, Some(true));
 }
 
 // Actions that left with the X11 stack, which cherrypie carried out on the
@@ -336,36 +136,17 @@ fn reject_rule_without_matcher() {
 }
 
 #[test]
-fn process_alone_is_valid_matcher() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        process = "firefox"
-        workspace = 2
-        "#,
-    );
-
-    config::load(&paths).unwrap(); // should not error
-}
-
-#[test]
-fn type_alone_is_valid_matcher() {
-    let (_dir, paths) = temp_config(
-        r#"
-        [[rule]]
-        type = "dialog"
-        above = true
-        "#,
-    );
-
-    config::load(&paths).unwrap(); // should not error
-}
-
-#[test]
 fn missing_file_loads_empty() {
     let paths = config::Paths::with_config(PathBuf::from("/tmp/cherrypie-nonexistent.toml"));
     let cfg = config::load(&paths).unwrap();
     assert!(cfg.rule.is_empty());
+}
+
+// A config named by its name alone has a folder to watch for its save.
+#[test]
+fn a_config_named_by_its_name_alone_is_in_the_folder_it_was_named_in() {
+    let paths = config::Paths::with_config(PathBuf::from("rules.toml"));
+    assert_eq!(paths.config_file, std::env::current_dir().unwrap().join("rules.toml"));
 }
 
 #[test]
@@ -381,8 +162,6 @@ fn reject_invalid_toml() {
     let err = config::load(&paths).unwrap_err();
     assert!(!err.is_empty());
 }
-
-// FULL EXAMPLE (the user's target config)
 
 #[test]
 fn parse_full_example_config() {
@@ -448,4 +227,81 @@ fn workspace_names_a_tag_or_an_index() {
     .unwrap();
     assert_eq!(cfg.rule[0].workspace, Some(cherrypie::api::Tag::Name("Z".into())));
     assert_eq!(cfg.rule[1].workspace, Some(cherrypie::api::Tag::Index(2)));
+}
+
+// WHERE THE CONFIG LIES
+
+#[test]
+fn config_lies_beside_demiurges() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = config::Paths::in_home(home.path()).unwrap();
+    assert_eq!(paths.config_file, home.path().join(".config/demiurge/cherrypie.toml"));
+    assert!(home.path().join(".config/demiurge").is_dir());
+    assert!(config::load(&paths).unwrap().rule.is_empty());
+}
+
+#[test]
+fn old_config_is_carried_and_its_directory_removed() {
+    let home = tempfile::tempdir().unwrap();
+    let old = home.path().join(".config/cherrypie");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("config.toml"), "[[rule]]\nclass = \"kitty\"\nworkspace = 2\n").unwrap();
+
+    let paths = config::Paths::in_home(home.path()).unwrap();
+    let cfg = config::load(&paths).unwrap();
+    assert_eq!(cfg.rule.len(), 1);
+    assert_eq!(cfg.rule[0].class.as_deref(), Some("kitty"));
+    assert!(!old.exists(), "the old directory stayed");
+}
+
+// DEMIURGE Settings goes by where the config lies: It moves nothing, so a
+// cherrypie of v0.10.0 still running keeps its rules.
+#[test]
+fn config_is_found_where_it_lies_and_left_there() {
+    let home = tempfile::tempdir().unwrap();
+    let here = home.path().join(".config/demiurge/cherrypie.toml");
+    assert_eq!(config::lies_in(home.path()), here);
+
+    let old = home.path().join(".config/cherrypie/config.toml");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "[[rule]]\nclass = \"kitty\"\nworkspace = 2\n").unwrap();
+    assert_eq!(config::lies_in(home.path()), old);
+    assert!(old.exists() && !here.exists(), "the config was moved");
+
+    let paths = config::Paths::in_home(home.path()).unwrap();
+    assert_eq!((config::lies_in(home.path()), paths.config_file), (here.clone(), here));
+}
+
+#[test]
+fn config_in_place_is_not_replaced_by_the_old_one() {
+    let home = tempfile::tempdir().unwrap();
+    let new = home.path().join(".config/demiurge");
+    let old = home.path().join(".config/cherrypie");
+    fs::create_dir_all(&new).unwrap();
+    fs::create_dir_all(&old).unwrap();
+    fs::write(new.join("cherrypie.toml"), "[[rule]]\nclass = \"new\"\nworkspace = 1\n").unwrap();
+    fs::write(old.join("config.toml"), "[[rule]]\nclass = \"old\"\nworkspace = 1\n").unwrap();
+
+    let paths = config::Paths::in_home(home.path()).unwrap();
+    assert_eq!(config::load(&paths).unwrap().rule[0].class.as_deref(), Some("new"));
+    assert!(old.join("config.toml").exists(), "the old config was taken though one was in place");
+}
+
+// DEMIURGE's config directory on another filesystem than cherrypie's old
+// one, as a directory linked from elsewhere is: The config is carried all
+// the same, copied where a rename cannot cross. /dev/shm is a filesystem of
+// its own.
+#[test]
+fn old_config_is_carried_to_another_filesystem() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir_in("/dev/shm").unwrap();
+    let old = home.path().join(".config/cherrypie");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("config.toml"), "[[rule]]\nclass = \"kitty\"\nworkspace = 2\n").unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), home.path().join(".config/demiurge")).unwrap();
+
+    let paths = config::Paths::in_home(home.path()).unwrap();
+    assert_eq!(config::load(&paths).unwrap().rule[0].class.as_deref(), Some("kitty"));
+    assert!(elsewhere.path().join("cherrypie.toml").is_file(), "the config did not cross to the other filesystem");
+    assert!(!old.exists(), "the old directory stayed");
 }

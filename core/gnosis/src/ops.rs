@@ -1,7 +1,7 @@
-// GNOSIS's file operations. A copy, a move, the trash and a deletion are
-// jobs the back runs one at a time on a thread of their own, told of each
-// item as it is begun and stopped before the next when asked: The window
-// answers its keys while gigabytes are copied.
+// GNOSIS's file operations. A copy, a move, the trash, a deletion and an
+// extraction are jobs the back runs one at a time on a thread of their own,
+// told of each item as it is begun and stopped before the next when asked:
+// The window answers its keys while gigabytes are copied.
 //
 // What a job puts in a directory arrives whole or not at all. A copy is
 // made under a hidden name beside its destination and renamed into place
@@ -9,13 +9,18 @@
 // two a copy that lands that way before the original is removed. Nothing is
 // written over unasked: A name taken is skipped, kept beside as a copy, or
 // replaced in one step, as the job was told, and a file pasted where it
-// already is becomes a copy beside itself.
+// already is becomes a copy beside itself. An archive is unpacked under a
+// hidden name too, into a folder that takes its place beside the archive
+// once every entry is in it.
 
+use std::ffi::OsStr;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::archive;
 use crate::fs;
 
 // A file is copied this much at a time, and a job told to stop is looked
@@ -40,6 +45,8 @@ pub enum Job {
     /// To the trash, the user's home trash being `home`.
     Trash { paths: Vec<PathBuf>, home: PathBuf },
     Delete(Vec<PathBuf>),
+    /// Each archive unpacked into a folder beside it, named for it.
+    Extract(Vec<PathBuf>),
 }
 
 /// Where a copy or a move left what it was given.
@@ -133,7 +140,6 @@ fn duplicate(src: &Path, dst: &Path, stop: &AtomicBool) -> Result<(), String> {
             _ => said("copying", e),
         })?;
     } else if kind.is_fifo() {
-        use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(dst.as_os_str().as_bytes()).map_err(|_| format!("{}: a name holds no NUL", name_of(src)))?;
         if unsafe { libc::mkfifo(path.as_ptr(), (meta.mode() & 0o777) as libc::mode_t) } != 0 {
             return Err(said("making", std::io::Error::last_os_error()));
@@ -312,6 +318,36 @@ pub fn move_to(src: &Path, into: &Path, clash: Clash, stop: &AtomicBool) -> Resu
     Ok(Placed::At(placed))
 }
 
+/// The archive `src` unpacked into a folder beside it, named for it, or as
+/// a copy is where that name is taken. An archive of nothing but a folder of
+/// that name is that folder, not one with another of its name inside. The
+/// folder is filled under a hidden name and takes its own once every entry
+/// is in it, so it is there whole or not at all; an entry that would land
+/// outside it ends the extraction.
+pub fn extract(src: &Path, stop: &AtomicBool) -> Result<Placed, String> {
+    let (Some(file), Some(beside)) = (src.file_name(), src.parent()) else {
+        return Err("nothing to extract".into());
+    };
+    let name = name_of(src);
+    let stem = archive::stem(&name).ok_or_else(|| format!("{name} is no archive by its name"))?;
+    // The folder's name is the file's own bytes, which `name` tells only as
+    // text: What marks an archive is ASCII, as long in the one as the other.
+    let folder = OsStr::from_bytes(&file.as_bytes()[..file.len() - (name.len() - stem.len())]);
+    let temp = temp_in(beside);
+    std::fs::DirBuilder::new().mode(0o700).create(&temp).map_err(|e| format!("extracting {name}: {e}"))?;
+    let placed = archive::unpack(src, &temp, stop).map_err(|why| if why == "cancelled" { why } else { format!("extracting {name}: {why}") }).and_then(|_| {
+        let own = temp.join(folder);
+        let alone = own.symlink_metadata().is_ok_and(|meta| meta.is_dir()) && std::fs::read_dir(&temp).is_ok_and(|held| held.count() == 1);
+        place(if alone { &own } else { &temp }, Target::New(beside.join(folder)), true)
+    });
+    // What was not placed goes: All of it, or the hidden folder emptied of
+    // the archive's own.
+    if temp.symlink_metadata().is_ok() {
+        let _ = fs::delete(&temp);
+    }
+    placed.map(Placed::At)
+}
+
 /// Run `job` here and now: The line that says how it went. `on_item` hears
 /// of each item as it is begun (its name, its place, how many there are),
 /// and `stop` set ends the job before the next. A job ends at the first
@@ -322,6 +358,7 @@ pub fn perform(job: &Job, stop: &AtomicBool, on_item: &mut dyn FnMut(&str, usize
         Job::Move { sources, .. } => ("moved", sources),
         Job::Trash { paths, .. } => ("trashed", paths),
         Job::Delete(paths) => ("deleted", paths),
+        Job::Extract(archives) => ("extracted", archives),
     };
     let mut done: Vec<String> = Vec::new();
     let mut skipped = 0;
@@ -338,6 +375,7 @@ pub fn perform(job: &Job, stop: &AtomicBool, on_item: &mut dyn FnMut(&str, usize
             Job::Move { into, clash, .. } => move_to(path, into, *clash, stop),
             Job::Trash { home, .. } => fs::trash_into(path, home, unsafe { libc::getuid() }).map(|_| Placed::At(path.clone())),
             Job::Delete(_) => fs::delete(path).map(|_| Placed::At(path.clone())),
+            Job::Extract(_) => extract(path, stop),
         };
         match outcome {
             Ok(Placed::At(_)) => done.push(name),

@@ -1,40 +1,21 @@
-#!/usr/bin/env python3
 """
-QEMU guest for DEMIURGE's tests, none of which run on the host
-(tests/suite.py runs them all): The cargo targets
-(tests/qemu/cargo_suite.py), anything that grabs input, takes a VT, runs
-PAM, runs setuid or installs a sandbox (the GORDIAN KNOT suite), and
-demiurge on a real screen (tests/qemu/demiurge_suite.py).
-A failure in here strands a throwaway VM, never the host session.
+What the stages of DEMIURGE's suite (tests/suite.toml) drive their QEMU
+guest with, and what they share. None of their tests runs on the host, which
+only builds: A failure in there strands a throwaway VM, never the host
+session.
 
-Disk layers, all under ~/.cache/demiurge-qemu/:
-  Arch-Linux-x86_64-cloudimg.qcow2  the official Arch cloud image,
-                                    checksum-verified, never written
-  provisioned.qcow2                 overlay on it: packages, the test
-                                    user, the PAM service
-  run.qcow2                         overlay on provisioned, recreated for
-                                    every run, so each run starts clean
-
-Nothing on the host needs root: KVM, user-mode networking (ssh forwarded
-to a free localhost port) and cloud-init's NoCloud seed served over HTTP
-to the guest at 10.0.2.2.
-
-Usage:
-  tests/qemu/guest.py fetch       download + verify the cloud image
-  tests/qemu/guest.py provision   build provisioned.qcow2 (once)
-  tests/qemu/guest.py test [-k NAME] [--montauk ARGS --montauk-out FILE]
-                                  build, push, run tests/qemu/gk_suite.py;
-                                  --montauk traces the run inside the guest
-                                  with the host's montauk, ARGS its own, and
-                                  writes its trace to FILE
-  tests/qemu/guest.py shell       fresh run overlay + an interactive ssh
+PRISM owns the guest: `prism vm` provisions what tests/qemu/guest.toml
+describes, boots it afresh for each stage and ends it, with nothing on the
+host needing root. A stage's script builds on the host, then starts again
+beside its guest through `prism vm drive` (drive), which names the guest's
+ssh port, its key and the folder of the run in the environment. In that
+folder are the sockets the guest file gives QEMU, and the screendumps and
+the guest's console stay there after.
 """
 
 import argparse
 import contextlib
 import functools
-import hashlib
-import http.server
 import json
 import os
 import shlex
@@ -43,63 +24,37 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
-import threading
 import time
-import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-
-CACHE = Path.home() / ".cache" / "demiurge-qemu"
-IMAGE_URL = "https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2"
-BASE = CACHE / "Arch-Linux-x86_64-cloudimg.qcow2"
-SUMS = CACHE / "Arch-Linux-x86_64-cloudimg.qcow2.SHA256"
-PROVISIONED = CACHE / "provisioned.qcow2"
-RUN = CACHE / "run.qcow2"
-KEY = CACHE / "id_ed25519"
-SERIAL_LOG = CACHE / "serial.log"
-QMP_SOCKET = CACHE / "qmp.sock"
-VNC_SOCKET = CACHE / "vnc.sock"
-VNC1_SOCKET = CACHE / "vnc1.sock"
-GPU_ID = "gpu"
 
 REPO = Path(__file__).resolve().parents[2]
 BUILD_DIR = Path("/tmp/demiurge-build")
-SUITE = Path(__file__).resolve().parent / "gk_suite.py"
+GUEST_FILE = Path(__file__).resolve().parent / "guest.toml"
 GUEST_TRACE = "/tmp/montauk.trace"
+# The run's folder, once `prism vm drive` has started this script, and in it
+# what the screen last showed.
+RUN = Path(os.environ.get("PRISM_VM_RUN", "/tmp/demiurge"))
+SHOT = RUN / "screen.ppm"
 
+# As the guest file has them: The image's own user, the account its steps
+# make and the GPU.
 GUEST_USER = "arch"
 TEST_USER = "gk"
 TEST_PASSWORD = "knot-test-pw"
-PACKAGES = [
-    "python", "pango", "cairo", "libxkbcommon", "ttf-dejavu",
-    # GNOSIS draws the icon theme's SVGs through it.
-    "librsvg",
-    # logind refuses a non-root sleep inhibitor without polkit, as on any
-    # desktop that has it; the cloud image ships without.
-    "polkit",
-    # demiurge: GBM and EGL on virtio-gpu, the keyboard and mouse,
-    # a seat it can take from an ssh session, and XWayland for its X11
-    # clients.
-    "mesa", "libinput", "seatd", "xorg-xwayland",
-    # quark's research runtime, run in demiurge: Its PipeWire audio
-    # and, when built with Khronos's registry, its Vulkan loader.
-    "libpipewire", "vulkan-icd-loader",
-    # The clipboard from each side of XWayland's bridge.
-    "xclip", "wl-clipboard",
-    # The greeter: greetd starts gordian_knot --login inside cage, which
-    # starts the session.
-    "greetd", "cage",
-    # The cargo targets: GNOSIS's collation suite is Perl, its drive tests
-    # start a bus of their own, demiurge's protocol tests nest its test
-    # window in a headless X server through winit's X11 backend, which
-    # loads the X libraries named, and the bar, the menus and GNOSIS's
-    # window are measured in the default config's font, Noto Sans.
-    "perl", "dbus", "xorg-server-xvfb", "libxcursor", "libxi", "libxkbcommon-x11", "noto-fonts",
-]
+GPU_ID = "gpu"
 
-MEMORY = "4096"
-CPUS = "4"
-BOOT_TIMEOUT = 240
+# Every program an install, a package and a session hold, listed here a second
+# time: A name lost from manifest.py's list is told by it.
+BINARIES = ["demiurge", "gordian_knot", "abraxas", "cherrypie", "medusa", "gnosis", "demiurge-settings"]
+
+# What a stage exits with where nothing of it can run on this box.
+NOTHING_RAN = 77
+
+
+class Fail(Exception):
+    """What a test found wrong, where the one that found it is no test: The
+    test's failure, in these words."""
 
 
 def log(level: str, msg: str) -> None:
@@ -111,84 +66,115 @@ def die(msg: str) -> None:
     sys.exit(1)
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def wait_for(pred: Callable[[], object], timeout: float, step: float = 0.5) -> bool:
+    """Whether `pred` holds within `timeout` seconds, asked every `step`."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(step)
+    return bool(pred())
 
 
-def ensure_key() -> str:
-    if not KEY.exists():
-        CACHE.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "demiurge-qemu",
-                        "-f", str(KEY)], check=True)
-    return KEY.with_suffix(".pub").read_text().strip()
+def judge(script: dict[str, object], k: str | None, *given: object) -> int:
+    """The tests of a stage's script, its globals, whose name contains `k`:
+    One after another as they are written there, each handed `given` and
+    saying what it found wrong, or None. What their stage exits with."""
+    picked = {name: test for name, test in script.items() if name.startswith("test_") and (k or "") in name}
+    if not picked:
+        log("ERROR", f"no test's name contains {k!r}")
+        return 1
+    failed = 0
+    for name, test in picked.items():
+        log("INFO", name)
+        SHOT.unlink(missing_ok=True)
+        try:
+            why = test(*given)
+        except Fail as e:
+            why = str(e)
+        except Exception as e:  # a broken harness step fails the test, not the run
+            why = f"{type(e).__name__}: {e}"
+        if why is None:
+            log("INFO", f"{name}: ok")
+            continue
+        failed += 1
+        if SHOT.exists():
+            why += f"\nits last screendump: {SHOT.replace(RUN / f'{name}.ppm')}"
+        log("ERROR", f"{name}: {why}")
+    log("ERROR" if failed else "INFO", f"{len(picked) - failed}/{len(picked)} passed")
+    return 1 if failed else 0
 
 
-def fetch() -> None:
-    CACHE.mkdir(parents=True, exist_ok=True)
-    if not SUMS.exists():
-        urllib.request.urlretrieve(IMAGE_URL + ".SHA256", SUMS)
-    want = SUMS.read_text().split()[0]
-    if BASE.exists() and sha256(BASE) == want:
-        log("INFO", f"cloud image present and verified: {BASE}")
-        return
-    part = BASE.with_suffix(".part")
-    log("INFO", f"downloading {IMAGE_URL}")
-    urllib.request.urlretrieve(IMAGE_URL, part)
-    if sha256(part) != want:
-        part.unlink()
-        die("cloud image checksum mismatch; download discarded")
-    part.rename(BASE)
-    log("INFO", f"verified: {BASE}")
+def stage(script: dict[str, object], build: Callable[[], object], ready: Callable[["Guest"], tuple]) -> int:
+    """A stage's script, its globals: `build` run on the host, then its tests
+    beside a guest, each handed what `ready` made of it. What it exits with."""
+    p = argparse.ArgumentParser(description=script["__doc__"], formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("-k", metavar="NAME", help="run only the tests whose name contains NAME")
+    add_montauk_arguments(p)
+    a = p.parse_args()
+    if not driven():
+        return drive(build)
+    g = Guest()
+    given = ready(g)
+    with montauk(g, a.montauk, a.montauk_out):
+        return judge(script, a.k, *given)
 
 
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def release() -> Path:
+    """The programs as the installer builds them: The directory they are in."""
+    build("--release", *(arg for name in BINARIES for arg in ("-p", name)))
+    return BUILD_DIR / "release"
 
 
-def overlay(path: Path, backing: Path) -> None:
-    path.unlink(missing_ok=True)
-    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", str(backing), "-F", "qcow2",
-                    str(path)], check=True)
+def probes() -> Path:
+    """The programs the tests are the other side of, the examples of three
+    crates, in a build of their own: What an example needs beside its crate
+    would go into the programs built with it."""
+    build("--release", "--examples", "-p", "demiurge", "-p", "gordian_knot", "-p", "gnosis-core")
+    return BUILD_DIR / "release" / "examples"
 
 
-class _QuietHandler(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, *args) -> None:
-        pass
+def build(*args: str) -> None:
+    subprocess.run(["cargo", "build", *args], cwd=REPO, env=dict(os.environ, CARGO_TARGET_DIR=str(BUILD_DIR)), check=True)
 
 
-class SeedServer:
-    """cloud-init NoCloud seed: The guest fetches user-data and meta-data
-    from http://10.0.2.2:PORT/, which slirp maps to this host loopback."""
+def prism() -> str | None:
+    """PRISM, or None with the one line said that nothing runs without it."""
+    path = shutil.which("prism")
+    if not path:
+        log("ERROR", "every test runs in a QEMU guest that PRISM boots, and prism is not on PATH")
+    return path
 
-    def __init__(self, pubkey: str):
-        self.dir = tempfile.TemporaryDirectory(prefix="demiurge-seed-")
-        root = Path(self.dir.name)
-        (root / "meta-data").write_text("instance-id: demiurge-qemu\nlocal-hostname: knot\n")
-        (root / "user-data").write_text(f"#cloud-config\nssh_authorized_keys:\n  - {pubkey}\n")
-        (root / "vendor-data").write_text("")
-        handler = functools.partial(_QuietHandler, directory=str(root))
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.port = self.httpd.server_address[1]
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
-    def close(self) -> None:
-        self.httpd.shutdown()
-        self.dir.cleanup()
+def driven() -> bool:
+    """Whether this script was started beside a guest."""
+    return "PRISM_VM_RUN" in os.environ
+
+
+def drive(build: Callable[[], object]) -> int:
+    """This script again, with the arguments it has, beside a fresh guest: 0
+    where it exits 0 there and 1 where it does not, or NOTHING_RAN without
+    PRISM. `build` runs on the host first, so no guest waits on a compiler."""
+    path = prism()
+    if not path:
+        return NOTHING_RAN
+    if subprocess.run([path, "vm", "build", str(GUEST_FILE)]).returncode != 0:
+        return 1
+    build()
+    return subprocess.run([path, "vm", "drive", str(GUEST_FILE), sys.executable, *sys.argv]).returncode
 
 
 class Qmp:
     """QEMU's machine protocol: Key events, screendumps, power."""
 
+    # The keys of what is typed, where a character is not its key's name.
+    NAMES = {" ": ("spc",), "/": ("slash",), "-": ("minus",), ".": ("dot",), "_": ("shift", "minus")}
+
     def __init__(self, path: Path):
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.connect(str(path))
         self.buf = b""
+        self.at = ()
         self.read()  # greeting
         self.call("qmp_capabilities")
 
@@ -208,7 +194,11 @@ class Qmp:
         self.sock.sendall(json.dumps(msg).encode() + b"\n")
         while True:
             reply = self.read()
-            if "return" in reply or "error" in reply:
+            # A key QEMU does not know is one nobody pressed, and a test that
+            # wants nothing to come of it would pass.
+            if "error" in reply:
+                raise RuntimeError(f"QEMU refused {cmd} {arguments}: {reply['error'].get('desc')}")
+            if "return" in reply:
                 return reply
 
     def keys(self, *qcodes: str, hold_ms: int | None = None) -> None:
@@ -218,20 +208,34 @@ class Qmp:
             args["hold-time"] = hold_ms
         self.call("send-key", **args)
 
+    def typed(self, text: str, enter: bool = False) -> None:
+        """`text` on the keyboard, a key a character, and Enter after it."""
+        for c in text:
+            self.keys(*self.NAMES.get(c, ("shift", c.lower()) if c.isupper() else (c,)))
+            # QEMU holds a key 10 ms and waits as long before the next: The
+            # guest has had this one by now, and Shift with it.
+            time.sleep(0.05)
+        if enter:
+            self.keys("ret")
+
+    def tablet(self, *at: int) -> None:
+        """The tablet's pointer to `at`, each axis 0 to 32767. The guest hears
+        nothing of a place the tablet is at already, whoever moved the pointer
+        since, so a place asked for again is left first."""
+        if at == self.at:
+            self.tablet(*(v ^ 4096 for v in at))
+            time.sleep(0.3)
+        self.at = at
+        self.call("input-send-event", events=[{"type": "abs", "data": {"axis": axis, "value": v}} for axis, v in zip("xy", at)])
+
     def point(self, x: float, y: float) -> None:
         """Move the tablet's pointer to a fraction of the screen."""
-        self.call("input-send-event", events=[
-            {"type": "abs", "data": {"axis": "x", "value": round(x * 32767)}},
-            {"type": "abs", "data": {"axis": "y", "value": round(y * 32767)}},
-        ])
+        self.tablet(round(x * 32767), round(y * 32767))
 
     def place(self, x: int, y: int, width: int, height: int) -> None:
         """Move the tablet's pointer onto pixel (x, y) of a width x height
         screen exactly: libinput scales its 0..32767 by size / 32768."""
-        self.call("input-send-event", events=[
-            {"type": "abs", "data": {"axis": "x", "value": -(-x * 32768 // width)}},
-            {"type": "abs", "data": {"axis": "y", "value": -(-y * 32768 // height)}},
-        ])
+        self.tablet(-(-x * 32768 // width), -(-y * 32768 // height))
 
     def move(self, dx: int, dy: int) -> None:
         """Relative motion, from the PS/2 mouse beside the tablet."""
@@ -255,13 +259,11 @@ class Qmp:
         """A key pressed, held until let go."""
         self.call("input-send-event", events=[{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": qcode}}}])
 
-    def screendump(self, path: Path, device: str = GPU_ID, head: int = 0) -> tuple[int, int, bytes]:
-        """What `head` of `device` shows, as (width, height, RGB bytes)."""
-        path.unlink(missing_ok=True)
-        reply = self.call("screendump", filename=str(path), device=device, head=head)
-        if "error" in reply:
-            raise RuntimeError(f"screendump: {reply['error']}")
-        data = path.read_bytes()
+    def screendump(self, head: int = 0) -> tuple[int, int, bytes]:
+        """What `head` shows, as (width, height, RGB bytes)."""
+        SHOT.unlink(missing_ok=True)
+        self.call("screendump", filename=str(SHOT), device=GPU_ID, head=head)
+        data = SHOT.read_bytes()
         # P6 header: magic, width height, maxval, one whitespace byte.
         fields, end = [], 0
         while len(fields) < 4:
@@ -317,88 +319,33 @@ class Vnc:
 
 
 class Guest:
-    """`gpu` is "std" (the GORDIAN KNOT suite's framebuffer console) or
-    "virtio" (virtio-gpu with two heads, for demiurge); `qmp`
-    opens the machine protocol as self.qmp, and with virtio-gpu QEMU's
-    VNC server as self.vnc. `shares` are host directories the guest
-    mounts read-only over 9p, each at its own path."""
+    """The guest this script was started beside."""
 
-    def __init__(self, disk: Path, seed: SeedServer | None = None, gpu: str = "std", qmp: bool = False,
-                 shares: tuple[Path, ...] = ()):
-        self.disk = disk
-        self.seed = seed
-        self.gpu = gpu
-        self.shares = shares
-        self.port = free_port()
-        self.proc: subprocess.Popen | None = None
-        self.qmp: Qmp | None = None
-        self.vnc: Vnc | None = None
-        self.vnc1: Vnc | None = None
-        self.qmp_wanted = qmp
+    def __init__(self) -> None:
+        self.port = os.environ["PRISM_VM_SSH_PORT"]
+        self.key = os.environ["PRISM_VM_SSH_KEY"]
 
-    def __enter__(self) -> "Guest":
-        cmd = [
-            "qemu-system-x86_64", "-enable-kvm", "-cpu", "host",
-            "-m", MEMORY, "-smp", CPUS,
-            "-drive", f"file={self.disk},if=virtio,format=qcow2",
-            "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{self.port}-:22",
-            "-display", "none",
-            "-serial", f"file:{SERIAL_LOG}",
-            "-no-reboot",
-        ]
-        if self.gpu == "virtio":
-            # An absolute tablet beside the PS/2 mouse, so QMP can place
-            # the pointer exactly, and the PS/2 mouse a relative one for
-            # QMP's relative motion: With the VMware port, QEMU's VMMouse,
-            # the guest drives it as absolute.
-            cmd += ["-machine", "vmport=off", "-vga", "none",
-                    "-device", f"virtio-gpu-pci,max_outputs=2,id={GPU_ID}",
-                    "-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0"]
-        else:
-            cmd += ["-vga", "std"]
-        if self.qmp_wanted:
-            QMP_SOCKET.unlink(missing_ok=True)
-            cmd += ["-qmp", f"unix:{QMP_SOCKET},server=on,wait=off"]
-            if self.gpu == "virtio":
-                VNC_SOCKET.unlink(missing_ok=True)
-                VNC1_SOCKET.unlink(missing_ok=True)
-                cmd += ["-vnc", f"unix:{VNC_SOCKET}",
-                        "-vnc", f"unix:{VNC1_SOCKET},id=head1,display={GPU_ID},head=1"]
-        if self.seed:
-            cmd += ["-smbios", f"type=1,serial=ds=nocloud;s=http://10.0.2.2:{self.seed.port}/"]
-        for i, share in enumerate(self.shares):
-            # QEMU's option parser takes a doubled comma for one in a value.
-            path = str(share).replace(",", ",,")
-            cmd += ["-fsdev", f"local,id=share{i},path={path},security_model=none,readonly=on",
-                    "-device", f"virtio-9p-pci,fsdev=share{i},mount_tag=share{i}"]
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
-        self.wait_ssh()
-        for i, share in enumerate(self.shares):
-            # Read-only and unchanging for the guest's life, so its cache
-            # never goes stale.
-            path = shlex.quote(str(share))
-            self.ssh(f"sudo mkdir -p {path} && sudo mount -t 9p"
-                     f" -o trans=virtio,version=9p2000.L,ro,cache=loose,msize=524288 share{i} {path}")
-        if self.qmp_wanted:
-            self.qmp = Qmp(QMP_SOCKET)
-            if self.gpu == "virtio":
-                self.vnc = Vnc(VNC_SOCKET)
-                self.vnc1 = Vnc(VNC1_SOCKET)
-        return self
+    @functools.cached_property
+    def qmp(self) -> Qmp:
+        return Qmp(RUN / "qmp.sock")
 
-    def __exit__(self, *exc) -> None:
-        if self.proc and self.proc.poll() is None:
-            self.ssh("sudo systemctl poweroff", check=False, timeout=15)
-            try:
-                self.proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
+    @functools.cached_property
+    def vnc(self) -> Vnc:
+        """Head 0's, told the size it has: QEMU passes over the one it was told
+        last, and before any was that is 0 x 0, which unplugs it."""
+        vnc = Vnc(RUN / "vnc.sock")
+        vnc.head(1280, 800)
+        return vnc
+
+    @functools.cached_property
+    def vnc1(self) -> Vnc:
+        """Head 1's."""
+        return Vnc(RUN / "vnc1.sock")
 
     def ssh_base(self) -> list[str]:
-        return ["ssh", "-i", str(KEY), "-p", str(self.port),
+        return ["ssh", "-i", self.key, "-p", self.port,
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=3", "-o", "BatchMode=yes",
+                "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
                 f"{GUEST_USER}@127.0.0.1"]
 
     def ssh(self, command: str, check: bool = True, timeout: float | None = None,
@@ -406,28 +353,56 @@ class Guest:
         return subprocess.run(self.ssh_base() + [command], check=check, timeout=timeout,
                               text=True, capture_output=capture)
 
+    def sh(self, command: str, timeout: float = 60) -> subprocess.CompletedProcess:
+        """`command` run in the guest and what it said, whatever it exits
+        with. No answer in `timeout` seconds, a guest ssh cannot reach and a
+        command a signal ended, which ssh gives the same code, are the test's
+        failure: One that wants the command to fail would take any of them
+        for its answer."""
+        try:
+            out = self.ssh(command, check=False, timeout=timeout, capture=True)
+        except subprocess.TimeoutExpired:
+            raise Fail(f"the guest gave no answer in {timeout} s to {command!r}") from None
+        if out.returncode == 255:
+            raise Fail(f"ssh never reached the guest for {command!r}, or a signal ended it there: "
+                       f"{out.stdout[-2000:]}{out.stderr.strip()}")
+        return out
+
+    def ok(self, command: str) -> bool:
+        return self.sh(command).returncode == 0
+
+    def there(self, *paths: str) -> list[str]:
+        """Those of `paths` that are in the guest as root sees it, a link to
+        nothing among them."""
+        look = "".join(f"[ -e {path} ] || [ -L {path} ] && echo {path}; " for path in paths)
+        out = self.sh(f"sudo -n sh -c {shlex.quote(look + 'echo looked')}")
+        found = out.stdout.split()
+        if not found or found.pop() != "looked":
+            raise Fail(f"the guest never said which of {paths} it has: {out.stdout}{out.stderr}")
+        return found
+
+    def answers(self) -> bool:
+        """Whether ssh reaches the guest at all."""
+        try:
+            return self.ssh("true", check=False, timeout=5, capture=True).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
     def scp(self, source: str, target: str) -> None:
-        subprocess.run(["scp", "-q", "-i", str(KEY), "-P", str(self.port),
+        subprocess.run(["scp", "-q", "-i", self.key, "-P", self.port,
                         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", source, target], check=True)
 
     def push(self, local: Path, remote: str) -> None:
         self.scp(str(local), f"{GUEST_USER}@127.0.0.1:{remote}")
 
+    def install(self, local: Path, remote: str, mode: str = "0755") -> None:
+        """`local` as the guest's own `remote`, root's."""
+        self.push(local, "/tmp/pushed")
+        self.ssh(f"sudo install -D -o root -g root -m {mode} /tmp/pushed {remote}")
+
     def pull(self, remote: str, local: Path) -> None:
         self.scp(f"{GUEST_USER}@127.0.0.1:{remote}", str(local))
-
-    def wait_ssh(self) -> None:
-        deadline = time.monotonic() + BOOT_TIMEOUT
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                die(f"qemu exited ({self.proc.returncode}); see {SERIAL_LOG}")
-            r = subprocess.run(self.ssh_base() + ["true"], capture_output=True)
-            if r.returncode == 0:
-                log("INFO", f"guest up, ssh on 127.0.0.1:{self.port}")
-                return
-            time.sleep(2)
-        die(f"guest never answered ssh within {BOOT_TIMEOUT}s; see {SERIAL_LOG}")
 
 
 def add_montauk_arguments(p: argparse.ArgumentParser) -> None:
@@ -480,83 +455,3 @@ def montauk(g: Guest, args: str | None, out: Path | None):
         g.ssh(f"sudo -n chmod a+r {GUEST_TRACE}")
         g.pull(GUEST_TRACE, out)
         log("INFO", f"wrote {out}")
-
-
-def provision() -> None:
-    if not BASE.exists():
-        fetch()
-    pubkey = ensure_key()
-    overlay(PROVISIONED, BASE)
-    subprocess.run(["qemu-img", "resize", "-q", str(PROVISIONED), "20G"], check=True)
-    seed = SeedServer(pubkey)
-    try:
-        with Guest(PROVISIONED, seed) as g:
-            g.ssh("sudo cloud-init status --wait >/dev/null")
-            log("INFO", "upgrading and installing: " + " ".join(PACKAGES))
-            g.ssh("sudo pacman -Syu --noconfirm --needed " + " ".join(PACKAGES))
-            g.ssh(f"sudo useradd -m {TEST_USER} && echo '{TEST_USER}:{TEST_PASSWORD}' | sudo chpasswd")
-            g.ssh("printf 'auth include system-auth\\n' | sudo tee /etc/pam.d/gordian_knot >/dev/null")
-            g.ssh(f"sudo systemctl enable seatd && sudo usermod -aG seat {GUEST_USER}")
-            # quark's runtime takes its Windows sync objects from ntsync.
-            g.ssh("echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf >/dev/null")
-            g.ssh("sudo touch /etc/cloud/cloud-init.disabled")
-            log("INFO", "provisioned")
-    finally:
-        seed.close()
-    log("INFO", f"wrote {PROVISIONED}")
-
-
-def build() -> tuple[Path, Path]:
-    env = dict(os.environ, CARGO_TARGET_DIR=str(BUILD_DIR))
-    subprocess.run(["cargo", "build", "--release", "-p", "gordian_knot", "--bin", "gordian_knot",
-                    "--example", "gk_probe"], cwd=REPO, env=env, check=True)
-    return BUILD_DIR / "release" / "gordian_knot", BUILD_DIR / "release" / "examples" / "gk_probe"
-
-
-def run_tests(selector: str | None, trace: str | None, trace_out: Path | None) -> int:
-    if not PROVISIONED.exists():
-        die("no provisioned image; run: tests/qemu/guest.py provision")
-    locker, probe = build()
-    overlay(RUN, PROVISIONED)
-    with Guest(RUN) as g:
-        g.push(locker, "/tmp/gordian_knot")
-        g.push(probe, "/tmp/gk-probe")
-        g.push(SUITE, "/tmp/gk_suite.py")
-        g.ssh("sudo install -o root -g root -m 4755 /tmp/gordian_knot /usr/local/bin/gordian_knot"
-              " && sudo install -m 0755 /tmp/gk-probe /usr/local/bin/gk-probe")
-        args = f" -k {selector}" if selector else ""
-        with montauk(g, trace, trace_out):
-            r = g.ssh(f"sudo python3 /tmp/gk_suite.py --user {TEST_USER} --password {TEST_PASSWORD}{args}",
-                      check=False)
-        return r.returncode
-
-
-def shell() -> None:
-    if not PROVISIONED.exists():
-        die("no provisioned image; run: tests/qemu/guest.py provision")
-    overlay(RUN, PROVISIONED)
-    with Guest(RUN) as g:
-        subprocess.run(g.ssh_base())
-
-
-def main() -> None:
-    for tool in ("qemu-system-x86_64", "qemu-img", "ssh", "scp", "ssh-keygen"):
-        if not shutil.which(tool):
-            die(f"{tool} not found")
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["fetch", "provision", "test", "shell"])
-    p.add_argument("-k", metavar="NAME", help="run only tests whose name contains NAME")
-    add_montauk_arguments(p)
-    a = p.parse_args()
-    if a.command == "fetch":
-        fetch()
-    elif a.command == "provision":
-        provision()
-    elif a.command == "test":
-        sys.exit(run_tests(a.k, a.montauk, a.montauk_out))
-    else:
-        shell()
-
-
-if __name__ == "__main__":
-    main()

@@ -4,14 +4,14 @@
 #   cd contrib/arch && makepkg -si
 
 pkgname=demiurge
-pkgver=0.10.0
+pkgver=0.11.0
 pkgrel=1
-pkgdesc='An opinionated Linux desktop: A Wayland compositor with its lock and login screen, screenshots, file manager, color temperature and window policy'
+pkgdesc='An opinionated Linux desktop: A Wayland compositor with its lock and login screen, screenshots, file manager, settings, color temperature and window policy'
 arch=('x86_64')
 url='https://github.com/wllclngn/DEMIURGE'
 license=('GPL-2.0-only')
-depends=('cairo' 'pango' 'librsvg' 'glib2' 'libxkbcommon' 'libinput' 'seatd' 'mesa' 'systemd-libs' 'pam' 'libgcc'
-         'glibc' 'noto-fonts')
+depends=('cairo' 'pango' 'librsvg' 'libarchive' 'glib2' 'libxkbcommon' 'libinput' 'seatd' 'mesa' 'systemd-libs' 'pam'
+         'libgcc' 'glibc' 'noto-fonts')
 makedepends=('rust' 'pkgconf' 'wayland' 'libdrm' 'python' 'cmake' 'git')
 optdepends=('greetd: the login screen'
             'cage: hosts the login screen'
@@ -21,7 +21,7 @@ optdepends=('greetd: the login screen'
             'brightnessctl: the brightness keys'
             'udisks2: drives in GNOSIS'
             'xdg-utils: files opened from GNOSIS (xdg-open)')
-backup=('etc/xdg/demiurge/config.toml' 'etc/pam.d/gordian_knot')
+backup=('etc/xdg/demiurge/settings.toml' 'etc/pam.d/gordian_knot')
 install=demiurge.install
 options=('!debug')
 
@@ -48,7 +48,7 @@ build() {
                "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/usr/src/cargo")
   export CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; printf '%s' "${flags[*]}")"
   unset RUSTFLAGS
-  cargo build --release --locked -p demiurge -p gordian_knot -p abraxas -p cherrypie -p medusa -p gnosis
+  cargo build --release --locked -p demiurge -p gordian_knot -p abraxas -p cherrypie -p medusa -p gnosis -p demiurge-settings
 }
 
 package() {
@@ -59,7 +59,7 @@ package() {
   # root; the rest of it drops to the user.
   install -Dm4755 "$release/gordian_knot" "$bin/gordian_knot"
   local name
-  for name in demiurge abraxas cherrypie medusa gnosis; do
+  for name in demiurge abraxas cherrypie medusa gnosis demiurge-settings; do
     install -Dm755 "$release/$name" "$bin/$name"
   done
   install -dm755 "$pkgdir/usr/bin"
@@ -97,7 +97,7 @@ EOF
   ln -s ../abraxas.service "$wants/abraxas.service"
   ln -s ../cherrypie.service "$wants/cherrypie.service"
 
-  install -Dm644 config.default.toml "$pkgdir/etc/xdg/demiurge/config.toml"
+  install -Dm644 config.default.toml "$pkgdir/etc/xdg/demiurge/settings.toml"
   printf 'auth include system-auth\n' | install -Dm644 /dev/stdin "$pkgdir/etc/pam.d/gordian_knot"
   install -Dm644 README.md "$pkgdir/usr/share/doc/demiurge/README.md"
   install -Dm644 CONFIG.md "$pkgdir/usr/share/doc/demiurge/CONFIG.md"

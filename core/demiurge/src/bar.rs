@@ -19,9 +19,9 @@ pub const TAGS_EDGE_PAD: i32 = 20;
 
 // The logo that leads demiurge's bars, as the apple leads macOS's, and
 // opens the system menu: `[bar] logo`, Tux unless it names another image or
-// none. Tux is white, the bar showing through where the drawing is not
-// (assets/tux.svg, which credits its sources). The logo stands this much
-// taller than a line of the bar's text.
+// none. Tux is in his black, white and yellow, a line around him standing
+// his black off a dark bar (assets/tux.svg, which credits its sources). The
+// logo stands this much taller than a line of the bar's text.
 const TUX_PNG: &[u8] = include_bytes!("../../../assets/tux.png");
 const LOGO_OVER_TEXT: f64 = 1.3;
 

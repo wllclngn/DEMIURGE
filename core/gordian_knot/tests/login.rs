@@ -1,13 +1,16 @@
-// The greeters' conversation with greetd, against a scripted greetd: A
-// wrong password shows greetd's error and asks for the username again, the
-// cancelled session's answer read so the next request gets its own, and
-// the right one starts the session.
+// The greeters' conversation with greetd, against a scripted greetd on a
+// socket: Each message is JSON behind its length, both ways. A wrong
+// password shows greetd's error and asks for the username again, the
+// cancelled session's answer read so the next request gets its own; what
+// greetd only tells is shown and acknowledged; and the right password starts
+// the session.
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use gordian_knot_core::greetd::Client;
 use gordian_knot_core::login::{Ask, Login, LoginConfig};
+use serde_json::json;
 
 fn read(s: &mut UnixStream) -> serde_json::Value {
     let mut len = [0u8; 4];
@@ -37,6 +40,7 @@ fn a_wrong_password_asks_again_and_the_right_one_starts_the_session() {
             PASSWORD,
             r#"{"type":"error","error_type":"auth_error","description":"pam_authenticate: AUTH_ERR"}"#,
             SUCCESS,
+            r#"{"type":"auth_message","auth_message_type":"info","auth_message":"1 failed login."}"#,
             PASSWORD,
             SUCCESS,
             SUCCESS,
@@ -47,7 +51,7 @@ fn a_wrong_password_asks_again_and_the_right_one_starts_the_session() {
         seen
     });
 
-    let cfg = LoginConfig { session_cmd: vec!["demiurge".into()], session_env: vec![] };
+    let cfg = LoginConfig { session_cmd: vec!["demiurge".into()], session_env: vec!["XDG_SESSION_TYPE=wayland".into()] };
     let mut login = Login::new(Client::connect(&sock).unwrap(), cfg);
     assert_eq!(login.ask, Ask::Username);
     login.answer(String::new()).unwrap();
@@ -61,17 +65,20 @@ fn a_wrong_password_asks_again_and_the_right_one_starts_the_session() {
 
     login.answer("alice".into()).unwrap();
     assert_eq!(login.ask, Ask::Prompt { text: "Password: ".into(), secret: true }, "the retry got a stale answer");
+    assert_eq!(login.status, "1 failed login.");
     login.answer("right".into()).unwrap();
     assert_eq!(login.ask, Ask::Started);
 
-    let seen = greetd.join().unwrap();
-    let kinds: Vec<&str> = seen.iter().map(|r| r["type"].as_str().unwrap()).collect();
     assert_eq!(
-        kinds,
-        ["create_session", "post_auth_message_response", "cancel_session", "create_session",
-         "post_auth_message_response", "start_session"]
+        greetd.join().unwrap(),
+        [
+            json!({"type": "create_session", "username": "alice"}),
+            json!({"type": "post_auth_message_response", "response": "wrong"}),
+            json!({"type": "cancel_session"}),
+            json!({"type": "create_session", "username": "alice"}),
+            json!({"type": "post_auth_message_response", "response": null}),
+            json!({"type": "post_auth_message_response", "response": "right"}),
+            json!({"type": "start_session", "cmd": ["demiurge"], "env": ["XDG_SESSION_TYPE=wayland"]}),
+        ]
     );
-    assert_eq!(seen[1]["response"], "wrong");
-    assert_eq!(seen[4]["response"], "right");
-    assert_eq!(seen[5]["cmd"][0], "demiurge");
 }

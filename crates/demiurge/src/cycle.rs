@@ -1,11 +1,14 @@
 // Alt+Tab under demiurge: The cycle walks the windows most
 // recently used first, focusing each as it goes while the ring stays as it
 // was, and the window chosen goes to the ring's front once Alt, or Super for
-// the cycle across tags, is let go. With `[general] alt_tab_preview` on, an
+// the cycle across tags, is let go. A minimized window is walked too and
+// stays hidden while the cycle lasts: It comes back if the cycle ends on
+// it. With `[general] alt_tab_preview` on, an
 // overlay on the focused monitor shows the candidates while the cycle lasts:
 // Each window's surfaces rendered small into a texture of its own, as the
 // window's own elements would collide with it in the scene, its title under
-// it, the chosen one framed.
+// it, an outline against it that is the accent's on the chosen one, a
+// minimized one dim and marked as the tag menu marks it.
 
 use demiurge_core::mru::CycleState;
 use smithay::backend::allocator::Fourcc;
@@ -27,11 +30,24 @@ pub const TILE_W: i32 = 240;
 pub const TILE_H: i32 = 150;
 pub const LABEL_H: i32 = 26;
 pub const PAD: i32 = 16;
+// How much of itself a minimized window's thumbnail shows, over black.
+const DIM: f32 = 0.4;
+
+/// A window of the cycle as the overlay's panel draws it.
+#[derive(Clone, PartialEq)]
+pub struct Tile {
+    pub title: String,
+    pub minimized: bool,
+    /// Its thumbnail's size, which lies in the middle of its tile.
+    pub size: (i32, i32),
+}
 
 impl Wm {
     /// A cycle bind pressed: The first press starts the cycle at the window
-    /// after the focused one (or the last, backward), each later one steps;
-    /// the target is focused, its tag shown if no monitor shows it.
+    /// after the focused one (or the one before it, backward), each later
+    /// one steps; the target is focused, its tag shown if no monitor shows
+    /// it. With the focus on none of them it starts at the ring's front, so
+    /// a tag's only window, minimized, is one press away.
     pub fn mru_cycle(&mut self, forward: bool, global: bool) {
         let (candidates, index) = match self.cycle.take() {
             Some(mut cycle) => {
@@ -44,31 +60,45 @@ impl Wm {
             }
             None => {
                 let tag = self.active_tags[self.focused_monitor];
-                // Minimized windows sit out the cycle; the tag menu is their
-                // way back.
                 let candidates: Vec<u64> = self
                     .mru
                     .as_slice()
                     .iter()
                     .copied()
-                    .filter(|&id| self.clients.iter().any(|c| c.id == id && !c.minimized && (global || c.tag == tag)))
+                    .filter(|&id| self.clients.iter().any(|c| c.id == id && (global || c.tag == tag)))
                     .collect();
-                if candidates.len() < 2 {
-                    return;
-                }
-                let index = if forward { 1 } else { candidates.len() - 1 };
+                let len = candidates.len();
+                let index = match (candidates.iter().position(|&id| self.focused == Some(id)), forward) {
+                    // The focused window alone is no cycle.
+                    (Some(_), _) if len < 2 => return,
+                    (Some(at), true) => (at + 1) % len,
+                    (Some(at), false) => (at + len - 1) % len,
+                    (None, _) if len == 0 => return,
+                    (None, true) => 0,
+                    (None, false) => len - 1,
+                };
                 (candidates, index)
             }
         };
         let target = candidates[index];
         self.cycle = Some(CycleState { candidates, index });
-        if let Some(tag) = self.clients.iter().find(|c| c.id == target).map(|c| c.tag) {
-            if !self.active_tags.contains(&tag) {
-                self.view_tag(tag);
-            }
-        }
-        self.focus_client(target);
+        self.walk_to(target);
         self.queue_redraw();
+    }
+
+    // The cycle on `target`: Its tag shown if no monitor shows it, and the
+    // window focused unless it is minimized, which it stays while the cycle
+    // lasts.
+    fn walk_to(&mut self, target: u64) {
+        let Some((tag, minimized)) = self.clients.iter().find(|c| c.id == target).map(|c| (c.tag, c.minimized)) else {
+            return;
+        };
+        if !self.active_tags.contains(&tag) {
+            self.view_tag(tag);
+        }
+        if !minimized {
+            self.focus_client(target);
+        }
     }
 
     /// Window `id` is gone: A cycle goes on over the rest, on the window
@@ -91,16 +121,20 @@ impl Wm {
         }
         let target = self.cycle.as_ref().and_then(|cycle| cycle.current());
         if let Some(target) = target {
-            self.focus_client(target);
+            self.walk_to(target);
         }
         self.queue_redraw();
     }
 
     /// The cycle's modifier let go: The window chosen goes to the ring's
-    /// front.
+    /// front, back on its tag and focused if it was minimized.
     pub(crate) fn finish_cycle(&mut self) {
         if let Some(cycle) = self.cycle.take() {
             if let Some(target) = cycle.current() {
+                if self.clients.iter().any(|c| c.id == target && c.minimized) {
+                    self.restore(target);
+                    self.focus_client(target);
+                }
                 self.mru.on_focus(target);
             }
             self.queue_redraw();
@@ -127,32 +161,34 @@ pub(crate) fn overlay(
     let tile = |i: i32| (px + PAD + (i % cols) * (TILE_W + PAD), py + PAD + (i / cols) * (TILE_H + LABEL_H + PAD));
 
     let mut out = Vec::new();
-    let mut titles = Vec::new();
+    let mut tiles = Vec::new();
     for (i, &id) in cycle.candidates.iter().enumerate() {
         let Some(c) = wm.clients.iter().find(|c| c.id == id) else {
-            titles.push(String::new());
-            continue;
-        };
-        titles.push(c.toplevel.title());
-        let Some(surface) = c.toplevel.wl_surface() else {
+            tiles.push(Tile { title: String::new(), minimized: false, size: (TILE_W, TILE_H) });
             continue;
         };
         let (cw, ch) = (c.w.max(1) as f64, c.h.saturating_sub(c.decor).max(1) as f64);
         let scale = (TILE_W as f64 / cw).min(TILE_H as f64 / ch).min(1.0);
         let size = ((cw * scale).round().max(1.0) as i32, (ch * scale).round().max(1.0) as i32);
+        tiles.push(Tile { title: c.toplevel.title(), minimized: c.minimized, size });
+        let Some(surface) = c.toplevel.wl_surface() else {
+            continue;
+        };
         let (tx, ty) = tile(i as i32);
         // The surface's own origin, past its window geometry's offset.
         let inset = c.surface_origin() - Point::from((c.x, c.y + c.decor as i32));
         let at = (tx + (TILE_W - size.0) / 2 - origin.x, ty + (TILE_H - size.1) / 2 - origin.y);
-        out.push(DemiurgeElement::Texture(thumbnail(renderer, &surface, inset, scale, size, at)?));
+        let alpha = if c.minimized { DIM } else { 1.0 };
+        out.push(DemiurgeElement::Texture(thumbnail(renderer, &surface, inset, scale, size, at, alpha)?));
     }
-    let panel = bar.cycle_element(renderer, (px - origin.x, py - origin.y), (pw, ph), cols, &titles, cycle.index)?;
+    let panel = bar.cycle_element(renderer, (px - origin.x, py - origin.y), (pw, ph), cols, &tiles, cycle.index)?;
     out.push(DemiurgeElement::Texture(panel));
     Ok(out)
 }
 
 // `surface` and its subsurfaces at `scale`, `inset` from its window's corner,
-// rendered into a texture `size` big, shown at `at`.
+// rendered into a texture `size` big, `alpha` of themselves over black,
+// shown at `at`.
 fn thumbnail(
     renderer: &mut GlesRenderer,
     surface: &WlSurface,
@@ -160,10 +196,11 @@ fn thumbnail(
     scale: f64,
     size: (i32, i32),
     at: (i32, i32),
+    alpha: f32,
 ) -> Result<TextureRenderElement<GlesTexture>, String> {
     let from = Point::<i32, Physical>::from(((inset.x as f64 * scale).round() as i32, (inset.y as f64 * scale).round() as i32));
     let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-        render_elements_from_surface_tree(renderer, surface, from, scale, 1.0, Kind::Unspecified);
+        render_elements_from_surface_tree(renderer, surface, from, scale, alpha, Kind::Unspecified);
     let mut texture: GlesTexture = renderer
         .create_buffer(Fourcc::Abgr8888, Size::<i32, Buffer>::from(size))
         .map_err(|e| format!("thumbnail buffer: {}", e))?;

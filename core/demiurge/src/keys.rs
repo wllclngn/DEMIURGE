@@ -3,6 +3,16 @@
 // Turning a keysym into what a key press matches against is demiurge's.
 
 use crate::Action;
+use crate::config::Keybind;
+
+/// The actions a keybind and a row of the system menu can name.
+pub const ACTIONS: [&str; 37] = [
+    "spawn", "close_window", "quit", "mru_next", "mru_prev", "mru_next_global", "mru_prev_global", "view_tag",
+    "view_prev_tag", "view_next_tag", "move_to_tag", "toggle_above", "toggle_fullscreen", "zoom_in", "zoom_out",
+    "minimize", "toggle_title_bar", "toggle_layout", "run_prompt", "screenshot", "lock", "system_menu", "about",
+    "settings", "force_quit", "sleep", "restart", "shut_down", "volume_up", "volume_down", "volume_mute",
+    "volume_mic_mute", "brightness_up", "brightness_down", "media_play_pause", "media_next", "media_prev",
+];
 
 pub fn parse_action(action: &str, args: &Option<String>, idx: usize) -> Result<Action, String> {
     match action {
@@ -41,6 +51,7 @@ pub fn parse_action(action: &str, args: &Option<String>, idx: usize) -> Result<A
         "zoom_in" => Ok(Action::ZoomIn),
         "zoom_out" => Ok(Action::ZoomOut),
         "minimize" => Ok(Action::Minimize),
+        "toggle_title_bar" => Ok(Action::ToggleTitleBar),
         "toggle_layout" => Ok(Action::ToggleLayout),
         "run_prompt" => Ok(Action::RunPrompt),
         "screenshot" => Ok(Action::Screenshot),
@@ -62,6 +73,32 @@ pub fn parse_action(action: &str, args: &Option<String>, idx: usize) -> Result<A
         "media_next" => Ok(Action::MediaNext),
         "media_prev" => Ok(Action::MediaPrev),
         _ => Err(format!("keybind[{}]: unknown action '{}'", idx, action)),
+    }
+}
+
+/// The keysyms a bind is on, two for a modifier bound alone, and what it
+/// does; or why DEMIURGE passes it over.
+pub fn resolve(bind: &Keybind, idx: usize) -> Result<(Vec<u32>, Action), String> {
+    let keysyms = match (modifier_keysyms(&bind.key), name_to_keysym(&bind.key)) {
+        (Some(_), _) if !bind.mods.is_empty() => {
+            return Err(format!("keybind[{}]: {} bound alone takes no mods", idx, bind.key));
+        }
+        (Some(pair), _) => pair.to_vec(),
+        (None, Some(one)) => vec![one],
+        (None, None) => return Err(format!("keybind[{}]: unknown key '{}'", idx, bind.key)),
+    };
+    Ok((keysyms, parse_action(&bind.action, &bind.args, idx)?))
+}
+
+/// The keysyms of a modifier's two keys, left and right, for a bind on the
+/// modifier alone: Its `key` is the name `mods` knows the modifier by.
+pub fn modifier_keysyms(name: &str) -> Option<[u32; 2]> {
+    match name {
+        "Super" => Some([0xffeb, 0xffec]),
+        "Alt" => Some([0xffe9, 0xffea]),
+        "Control" => Some([0xffe3, 0xffe4]),
+        "Shift" => Some([0xffe1, 0xffe2]),
+        _ => None,
     }
 }
 

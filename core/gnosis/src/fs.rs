@@ -2,7 +2,7 @@
 // (a rename that writes over nothing, a new folder, a deletion). Copies and
 // moves are ops.rs's.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 // The home trash: $XDG_DATA_HOME/Trash, by default ~/.local/share/Trash.
@@ -227,22 +227,26 @@ pub fn url_encode(s: impl AsRef<[u8]>) -> String {
     out
 }
 
-pub fn url_decode(s: &str) -> String {
+// The path `s` escapes, to the byte: A name need be no text. A % that
+// begins no escape is itself.
+pub fn url_decode(s: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
     let bytes = s.as_bytes();
+    let digit = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2))
+        {
+            out.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    OsString::from_vec(out).into()
 }
 
 fn now_iso8601() -> String {

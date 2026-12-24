@@ -27,20 +27,54 @@ impl Paths {
         let home = std::env::var("HOME").map_err(|_| {
             io::Error::new(io::ErrorKind::NotFound, "HOME not set")
         })?;
+        Self::in_home(Path::new(&home))
+    }
 
-        let config_dir = PathBuf::from(&home).join(".config").join("abraxas");
+    /// The paths under `home`, their directories made: The config beside
+    /// DEMIURGE's, which the daemon only reads, and the override and the
+    /// pid file in a directory of ABRAXAS's own, the one its sandbox lets
+    /// it write. What v0.10.0 kept in `~/.config/abraxas` is carried to
+    /// them first, where it has not been.
+    pub fn in_home(home: &Path) -> Result<Self, io::Error> {
+        let config_dir = home.join(".config").join("demiurge");
+        let state_dir = home.join(".local").join("state").join("abraxas");
+        let old_dir = home.join(".config").join("abraxas");
         fs::create_dir_all(&config_dir)?;
-        Ok(Self::in_dir(&config_dir))
+        fs::create_dir_all(&state_dir)?;
+        let paths = Self {
+            config_file: config_dir.join("abraxas.toml"),
+            legacy_ini: old_dir.join("config.ini"),
+            override_file: state_dir.join("override.json"),
+            pid_file: state_dir.join("daemon.pid"),
+        };
+        carry(&old_dir.join("config.toml"), &paths.config_file)?;
+        carry(&old_dir.join("override.json"), &paths.override_file)?;
+        // Gone once nothing is left in it.
+        let _ = fs::remove_dir(&old_dir);
+        Ok(paths)
     }
+}
 
-    pub fn in_dir(config_dir: &Path) -> Self {
-        Self {
-            config_file: config_dir.join("config.toml"),
-            legacy_ini: config_dir.join("config.ini"),
-            override_file: config_dir.join("override.json"),
-            pid_file: config_dir.join("daemon.pid"),
-        }
+/// The config under `home` where it lies, nothing moved: v0.10.0's stays in
+/// its own directory until ABRAXAS carries it as it starts, since one of
+/// v0.10.0 still running reads it there.
+pub fn lies_in(home: &Path) -> PathBuf {
+    let config = home.join(".config");
+    let (here, old) = (config.join("demiurge").join("abraxas.toml"), config.join("abraxas").join("config.toml"));
+    if !here.exists() && old.exists() { old } else { here }
+}
+
+/// `old` moved to `new`, where there is an `old` and no `new` yet: Renamed,
+/// or copied and removed where the two lie on different filesystems.
+fn carry(old: &Path, new: &Path) -> Result<(), io::Error> {
+    if new.exists() || !old.exists() {
+        return Ok(());
     }
+    fs::rename(old, new)
+        .or_else(|_| fs::copy(old, new).and_then(|_| fs::remove_file(old)))
+        .map_err(|e| io::Error::new(e.kind(), format!("carrying {} to {}: {}", old.display(), new.display(), e)))?;
+    eprintln!("[config] carried {} to {}", old.display(), new.display());
+    Ok(())
 }
 
 /// Geographic location
@@ -65,15 +99,16 @@ impl std::fmt::Display for ConfigError {
     }
 }
 
+/// The config as its file has it.
 #[derive(Deserialize)]
-struct ConfigToml {
-    location: LocationToml,
+pub struct ConfigToml {
+    pub location: LocationToml,
 }
 
 #[derive(Deserialize)]
-struct LocationToml {
-    latitude: f64,
-    longitude: f64,
+pub struct LocationToml {
+    pub latitude: f64,
+    pub longitude: f64,
 }
 
 /// Manual override state
@@ -99,11 +134,12 @@ pub fn load_location(paths: &Paths) -> Result<Location, ConfigError> {
             )))
         }
     };
-    parse_location_toml(&content)
+    parse(&content)
         .map_err(|e| ConfigError::Invalid(format!("{}: {}", paths.config_file.display(), e)))
 }
 
-fn parse_location_toml(content: &str) -> Result<Location, String> {
+/// The location a config of this text names.
+pub fn parse(content: &str) -> Result<Location, String> {
     let cfg: ConfigToml = toml::from_str(content).map_err(|e| e.to_string())?;
     let loc = Location {
         lat: cfg.location.latitude,
@@ -137,6 +173,10 @@ pub fn load_or_create_location(paths: &Paths) -> Result<Location, ConfigError> {
         write_config(paths, loc, "Migrated from config.ini.")
             .map_err(|e| ConfigError::Invalid(format!("{}: {}", paths.config_file.display(), e)))?;
         let _ = fs::remove_file(&paths.legacy_ini);
+        // Its directory with it, where it was the last file there.
+        if let Some(dir) = paths.legacy_ini.parent() {
+            let _ = fs::remove_dir(dir);
+        }
         eprintln!(
             "[config] migrated {} -> {}",
             paths.legacy_ini.display(),

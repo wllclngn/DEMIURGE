@@ -65,6 +65,14 @@ impl Backend {
         }
     }
 
+    // The real screen's monitors left lit on the session's last frame as
+    // it ends; the test window goes with its own.
+    pub fn leave_lit(&mut self) {
+        if let Backend::Screen(screen) = self {
+            screen.leave_lit();
+        }
+    }
+
     pub fn change_vt(&mut self, vt: i32) {
         if let Backend::Screen(screen) = self {
             screen.change_vt(vt);
@@ -206,8 +214,10 @@ pub struct Runtime {
     // Text typed through an input method into the focused window.
     pub text_input: smithay::wayland::text_input::TextInputManagerState,
     pub input_method: smithay::wayland::input_method::InputMethodManagerState,
-    // Server-side title bars for the toplevels that ask.
+    // Server-side title bars for the toplevels that ask, over xdg-decoration
+    // and over KDE's server-decoration.
     pub decorations: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
+    pub kde_decorations: smithay::wayland::shell::kde::decoration::KdeDecorationState,
     // Frame pacing: A content update held until the one before it has been
     // on screen (fifo), or until the refresh its timestamp names (commit
     // timing).

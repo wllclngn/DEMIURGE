@@ -20,6 +20,9 @@
 //     seconds clock ticks on
 //   - Session logging: stderr moved off a VT onto journald
 //   - Starting the session's programs, tracking and reaping them
+//   - The window a program of the desktop's draws for itself, GNOSIS's
+//     and DEMIURGE Settings': Its strip, side, rows, fields, sheet and
+//     menus
 //
 // What stays in demiurge: The window manager state itself (Wm), its
 // event handling, keybind compilation, input grabs and everything else
@@ -42,7 +45,9 @@ pub mod session;
 pub mod spawn;
 pub mod titlebar;
 pub mod torrentius;
+pub mod wake;
 pub mod watch;
+pub mod window;
 pub mod xsettings;
 
 pub use action::Action;

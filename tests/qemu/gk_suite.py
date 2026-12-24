@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """
-GORDIAN KNOT suite. Runs INSIDE the QEMU guest only, as root; guest.py
-pushes it and starts it. It refuses to run anywhere else: these tests take
-VTs, PAM attempts and faillock tallies, which on a host can strand the
-session.
+GORDIAN KNOT suite. Runs INSIDE the QEMU guest only, as root; gk_test.py
+starts it there. It refuses to run anywhere else: These tests take VTs, PAM
+attempts and faillock tallies, which on a host can strand the session.
 
 Each test drives the installed setuid /usr/local/bin/gordian_knot through
 its VT lock (`--vt`): Keys go in through gk-probe's keyboard on
@@ -21,6 +20,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guest import Fail, judge, log, wait_for  # noqa: E402
+
 LOCKER = "/usr/local/bin/gordian_knot"
 PROBE = "/usr/local/bin/gk-probe"
 LOG_DIR = Path("/tmp/gk-suite")
@@ -31,26 +33,9 @@ HOME = ""
 UID = -1
 
 
-def log(level: str, msg: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {'[' + level + ']':<8} {msg}", flush=True)
-
-
-class Fail(Exception):
-    pass
-
-
 def check(cond: bool, msg: str) -> None:
     if not cond:
         raise Fail(msg)
-
-
-def wait_for(pred, timeout: float, step: float = 0.2) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(step)
-    return pred()
 
 
 def as_user(argv: list[str], env: dict[str, str], **kw) -> subprocess.Popen:
@@ -129,6 +114,12 @@ def proc_status(pid: int) -> dict[str, str]:
     return out
 
 
+def cpu_ticks(pid: int) -> int:
+    """The time `pid` has run for, in hundredths of a second."""
+    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    return int(fields[11]) + int(fields[12])
+
+
 def renderers(pid: int) -> list[int]:
     """The children of `pid` running as the user: The lock's renderer."""
     def the_users(k: int) -> bool:
@@ -202,9 +193,16 @@ def locked(lk: Locker, before: str) -> None:
 def unlock(lk: Locker, before: str) -> None:
     typed(PASSWORD)
     pressed("enter")
+    unlocked(lk, before)
+
+
+def unlocked(lk: Locker, before: str) -> None:
+    """The lock gone as it goes on the right password, and no other way: It
+    exits 0 and gives `before` back, its renderer sandboxed all along."""
     check(wait_for(lambda: not lk.alive(), 15), "the right password did not unlock:\n" + lk.output())
     check(lk.proc.returncode == 0, f"the lock exited {lk.proc.returncode}:\n" + lk.output())
     check(wait_for(lambda: active_vt() == before, 5), f"{before} not given back ({active_vt()})")
+    check("; continuing" not in lk.output(), "the renderer drew outside a sandbox:\n" + lk.output())
 
 
 # TESTS
@@ -283,7 +281,7 @@ def test_keypad_digits_count():
         pressed("kp2")
         typed("pw")
         pressed("enter")
-        check(wait_for(lambda: not lk.alive(), 15), "keypad digits did not reach the password:\n" + lk.output())
+        unlocked(lk, before)
     finally:
         lk.close()
         release_console(before)
@@ -291,9 +289,18 @@ def test_keypad_digits_count():
         faillock_reset()
 
 
+# A renderer killed is started again, at once where it had run for a while and
+# within a second where it had not, and the holder sleeps before and after: Each
+# wait ended as it began for as long as the first's end of the socket was hung
+# up, or the next one's first word unread.
 def test_a_killed_renderer_keeps_the_lock():
     before = active_vt()
     lk = Locker("killed_renderer")
+
+    def started(since: list[int]) -> bool:
+        """Whether a renderer that is none of `since` is there."""
+        return wait_for(lambda: any(k not in since for k in renderers(lk.proc.pid)), 8, step=0.05)
+
     try:
         locked(lk, before)
         killed = renderers(lk.proc.pid)
@@ -302,8 +309,16 @@ def test_a_killed_renderer_keeps_the_lock():
             kill_tree(k)
         time.sleep(1)
         check(lk.alive() and active_vt() != before, "killing the renderer released the lock:\n" + lk.output())
-        check(wait_for(lambda: any(k not in killed for k in renderers(lk.proc.pid)), 8),
-              "the renderer never came back after being killed:\n" + lk.output())
+        check(started(killed), "the renderer never came back after being killed:\n" + lk.output())
+        ran = cpu_ticks(lk.proc.pid)
+        again = [k for k in renderers(lk.proc.pid) if k not in killed]
+        for k in again:
+            kill_tree(k)
+        check(started(killed + again), "the renderer never came back after being killed as it started:\n" + lk.output())
+        time.sleep(3)
+        ran = cpu_ticks(lk.proc.pid) - ran
+        log("INFO", f"  the holder ran for {ran / 100} s of the four after its renderer was killed again")
+        check(ran < 30, "the holder does not sleep once its renderer was killed")
         unlock(lk, before)
     finally:
         lk.close()
@@ -345,8 +360,11 @@ def test_a_killed_holder_is_locked_again_by_its_warden():
         check(len(wardens) == 1, f"want one warden beside the renderer, found {children(lk.proc.pid)}")
         warden = wardens[0]
         time.sleep(1)
+        # Stopped, the renderer cannot see its holder go, and goes with it.
+        os.kill(drawing[0], signal.SIGSTOP)
         os.kill(lk.proc.pid, signal.SIGKILL)
         check(wait_for(lambda: "locking again" in lk.output(), 8), "no word from the warden:\n" + lk.output())
+        check(wait_for(lambda: gone(drawing[0]), 5), "the killed holder's renderer is still there")
         # The warden gave the console back and is the lock again: A console
         # of its own in front, its own renderer drawing on it.
         check(wait_for(lambda: active_vt() != before and bool(renderers(warden)) and fb_colors() > 16, 10),
@@ -365,8 +383,44 @@ def test_a_killed_holder_is_locked_again_by_its_warden():
         faillock_reset()
 
 
+# With no framebuffer to draw on the lock's prompt is text on its console, a dot
+# for each character. It takes a password as the panels do: An arrow key and a
+# function key are none of it, BackSpace takes a character back and Ctrl+U all.
+def test_with_no_framebuffer_the_prompt_is_text():
+    before = active_vt()
+    fb0, hidden = Path("/dev/fb0"), Path("/dev/fb0.hidden")
+    fb0.rename(hidden)
+    lk = Locker("text_prompt")
+
+    def shown() -> str:
+        """The text on the console in front."""
+        return Path("/dev/vcsu").read_bytes().decode("utf-32-le", errors="replace")
+
+    def dots(count: int) -> None:
+        check(wait_for(lambda: shown().count("●") == count, 5), f"{shown().count('●')} dots, not {count}:\n{shown().rstrip()}")
+
+    try:
+        check(wait_for(lambda: active_vt() != before and "PASSWORD" in shown(), 8), "no prompt on the lock's console:\n" + lk.output())
+        typed("wrong")
+        dots(5)
+        pressed("up")
+        pressed("f1")
+        pressed("backspace")
+        dots(4)
+        pressed("ctrl+u")
+        dots(0)
+        pressed("up")
+        unlock(lk, before)
+    finally:
+        hidden.rename(fb0)
+        lk.close()
+        release_console(before)
+        faillock_reset()
+
+
 def in_guest() -> bool:
-    return Path("/etc/hostname").read_text().strip() == "knot" and Path("/etc/cloud/cloud-init.disabled").exists()
+    """A step of tests/qemu/guest.toml wrote it."""
+    return Path("/etc/demiurge-guest").exists()
 
 
 def main() -> None:
@@ -383,23 +437,7 @@ def main() -> None:
     entry = pwd.getpwnam(USER)
     HOME, UID = entry.pw_dir, entry.pw_uid
 
-    tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]
-    if a.k:
-        tests = [(n, f) for n, f in tests if a.k in n]
-    failed = []
-    for name, fn in tests:
-        log("INFO", f"RUN   {name}")
-        try:
-            fn()
-            log("INFO", f"PASS  {name}")
-        except Fail as e:
-            failed.append(name)
-            log("ERROR", f"FAIL  {name}: {e}")
-        except Exception as e:
-            failed.append(name)
-            log("ERROR", f"FAIL  {name}: {type(e).__name__}: {e}")
-    log("INFO", f"{len(tests) - len(failed)}/{len(tests)} passed")
-    sys.exit(1 if failed else 0)
+    sys.exit(judge(globals(), a.k))
 
 
 if __name__ == "__main__":

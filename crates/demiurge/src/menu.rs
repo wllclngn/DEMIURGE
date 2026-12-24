@@ -113,10 +113,11 @@ impl Wm {
         self.queue_redraw();
     }
 
-    /// A key while a menu is open.
-    pub(crate) fn menu_key(&mut self, keysym: u32) {
+    /// A key while a menu is open. Whether it stepped along the menu, which
+    /// a held key does again: One that picks or closes acts once.
+    pub(crate) fn menu_key(&mut self, keysym: u32) -> bool {
         let Some(open) = self.menu.as_mut() else {
-            return;
+            return false;
         };
         if matches!(open.kind, Kind::Calendar(_)) {
             match keysym {
@@ -124,10 +125,13 @@ impl Wm {
                 0xff51 | 0xff52 | 0xff55 => self.step_calendar(-1),
                 // Right, Down, Page Down: A month on.
                 0xff53 | 0xff54 | 0xff56 => self.step_calendar(1),
-                0xff1b => self.close_menu(),
-                _ => {}
+                0xff1b => {
+                    self.close_menu();
+                    return false;
+                }
+                _ => return false,
             }
-            return;
+            return true;
         }
         match keysym {
             // Up, Down
@@ -138,16 +142,17 @@ impl Wm {
                 if let Some(i) = open.menu.selected {
                     self.pick_menu(i, true);
                 }
-                return;
+                return false;
             }
             // Escape
             0xff1b => {
                 self.close_menu();
-                return;
+                return false;
             }
-            _ => return,
+            _ => return false,
         }
         self.menu_changed();
+        true
     }
 
     /// The pointer moved while a menu is open: The row under it is chosen.

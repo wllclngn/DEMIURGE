@@ -34,7 +34,7 @@ user = "greeter"
 
 # The session command gordian_knot --login asks greetd to start on a
 # successful login is NOT set here. Unset, it is DEMIURGE's own session
-# beside the greeter; the user's ~/.config/demiurge/config.toml can name
+# beside the greeter; the user's ~/.config/demiurge/settings.toml can name
 # another:
 #
 #   [gordian_knot]

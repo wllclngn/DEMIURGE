@@ -268,9 +268,7 @@ impl Session {
     fn start(name: &str, monitors: &[u32], held: Option<OverrideState>) -> Self {
         let dir = std::env::temp_dir().join(format!("abraxas-wayland-{}-{}", std::process::id(), name));
         let _ = fs::remove_dir_all(&dir);
-        let config_dir = dir.join(".config").join("abraxas");
-        fs::create_dir_all(&config_dir).unwrap();
-        let paths = Paths::in_dir(&config_dir);
+        let paths = Paths::in_home(&dir).unwrap();
         config::save_location(&paths, 41.8781, -87.6298).unwrap();
         if let Some(held) = held {
             config::save_override(&paths, &held).unwrap();
@@ -434,5 +432,52 @@ fn an_override_held_over_a_restart_starts_from_the_sun() {
     assert_ne!(held.start_temp, 0, "the daemon wrote no temperature to start from:\n{}", s.log());
     s.ramp();
     s.running();
+    s.stop();
+}
+
+// The sun's schedule came back to the target while no daemon ran: The
+// override is over as one starts, and not held to the next dusk.
+#[test]
+fn an_override_the_sun_came_back_to_with_no_daemon_is_over() {
+    let held = OverrideState { issued_at: abraxas::now_epoch() - 2 * 24 * 3600, ..held_at(4700, 3, 6500) };
+    let mut s = Session::start("over", &[10], Some(held));
+    s.logged("Solar caught up");
+    assert!(!s.paths.override_file.exists(), "the override was left");
+    s.running();
+    s.stop();
+}
+
+// `abraxas --reset` ends the override a running daemon holds, too, which
+// does not hear of its file taken away.
+#[test]
+fn a_reset_ends_the_override_the_daemon_holds() {
+    let mut s = Session::start("reset", &[10], Some(held_at(1500, 0, 1500)));
+    s.running();
+    // On no display: The daemon has the gamma.
+    let reset = Command::new(env!("CARGO_BIN_EXE_abraxas"))
+        .arg("--reset")
+        .env("HOME", &s.dir)
+        .env("XDG_RUNTIME_DIR", &s.dir)
+        .env("WAYLAND_DISPLAY", "none")
+        .env_remove("WAYLAND_SOCKET")
+        .output()
+        .unwrap();
+    assert!(reset.status.success(), "{reset:?}");
+    s.logged("Override cleared");
+    assert!(!s.paths.override_file.exists(), "the reset left the override");
+    s.stop();
+}
+
+// A location saved as an editor saves it, written under another name and
+// renamed over the config, reaches the daemon as one written in place does.
+#[test]
+fn a_config_saved_by_rename_reaches_the_daemon() {
+    let mut s = Session::start("rename", &[10], None);
+    s.running();
+
+    let beside = Paths::in_home(&s.dir.join("saved")).unwrap();
+    config::save_location(&beside, 51.5074, -0.1278).unwrap();
+    fs::rename(&beside.config_file, &s.paths.config_file).unwrap();
+    s.logged("Location updated: 51.5074, -0.1278");
     s.stop();
 }

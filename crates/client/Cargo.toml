@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# The window's parts a toplevel is drawn and resized by, and the menus'
+# shadow.
+demiurge-core = { path = "../../core/demiurge" }
 cairo-rs = { version = "0.20", features = ["png"] }
 libc = "0.2"
 memmap2 = "0.9"

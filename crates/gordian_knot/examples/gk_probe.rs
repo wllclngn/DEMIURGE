@@ -5,8 +5,8 @@
 // kernel hands one over from a real keyboard:
 //
 //   gk-probe uinput-type TEXT     letters, digits, '-', '_' and spaces
-//   gk-probe uinput-key NAME      enter, backspace, escape, up, ctrl+u,
-//                                 num_lock, kp0 .. kp9
+//   gk-probe uinput-key NAME      enter, backspace, escape, up, f1,
+//                                 ctrl+u, num_lock, kp0 .. kp9
 
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ const KEY_U: u16 = 22;
 const KEY_ENTER: u16 = 28;
 const KEY_LEFTCTRL: u16 = 29;
 const KEY_LEFTSHIFT: u16 = 42;
+const KEY_F1: u16 = 59;
 const KEY_NUMLOCK: u16 = 69;
 const KEY_UP: u16 = 103;
 // The keypad's 0 to 9.
@@ -176,6 +177,7 @@ fn key(name: &str) {
         "backspace" => (KEY_BACKSPACE, &[]),
         "escape" => (KEY_ESC, &[]),
         "up" => (KEY_UP, &[]),
+        "f1" => (KEY_F1, &[]),
         "ctrl+u" => (KEY_U, &[KEY_LEFTCTRL]),
         "num_lock" => (KEY_NUMLOCK, &[]),
         kp => match kp.strip_prefix("kp").and_then(|d| d.parse::<usize>().ok()).filter(|&d| d < 10) {

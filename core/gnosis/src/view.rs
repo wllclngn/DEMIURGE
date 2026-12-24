@@ -32,6 +32,10 @@
 // The keys are Explorer's. The colours and the font are the config's, and
 // so are whether the places show and which columns the list has, the
 // ones the bar and the menus are drawn in.
+//
+// What the window is made of is demiurge-core's `window`, and DEMIURGE
+// Settings is made of it too: The strip and its lights, the side, the bar
+// a row lies on, a field typed in, the scroller, the sheet and the menus.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -42,10 +46,20 @@ use std::time::{Duration, Instant};
 
 use demiurge_core::clock;
 use demiurge_core::config::Config;
-use demiurge_core::menu::{self, Item, Menu};
+use demiurge_core::menu::Menu;
 use demiurge_core::titlebar::{self, Light};
 use demiurge_core::torrentius;
+use demiurge_core::window::sym::{
+    BACK_TAB, BACKSPACE, DELETE, DOWN, END, ESCAPE, F2, F3, F4, F5, F10, HOME, KP_ENTER, LEFT, MENU, PAGE_DOWN, PAGE_UP,
+    RETURN, RIGHT, SPACE, TAB, UP,
+};
+use demiurge_core::window::{
+    self, ANSWER_H, BAR_INSET, BAR_R, BUTTON, CELL, DOUBLE_PRESS, FIELD_H, FIELD_R, Mark, Menus, ON_BAR, PAD, ROW_PAD,
+    SCROLLER_LANE, SCROLLER_ROOM, SEEK_PAUSE, SIDE_TOP, SIDE_W, STRIP_H, Sheet, TYPED_INSET, TYPED_PAD, Theme, Toward,
+    chevron, ink, show, text_layout,
+};
 
+use crate::archive;
 use crate::back::{Answer, Question, Reading, Request, Row, Select, Sight, Snapshot};
 use crate::drives;
 use crate::icons::{Dirs, Icons};
@@ -54,21 +68,14 @@ use crate::listing::{Column, Kind, Order};
 use crate::ops::Clash;
 use crate::thumbs::Picture;
 
+pub use demiurge_core::window::{CORNER_R, EDGE, Edge, Hang, Mods, WHEEL_ROWS};
+
 /// The window's size until the compositor gives it another, and the least
 /// it asks to be.
 pub const WIDTH: u16 = 940;
 pub const HEIGHT: u16 = 600;
 pub const MIN_WIDTH: u16 = 520;
 pub const MIN_HEIGHT: u16 = 260;
-/// The rounding of the window's corners while it draws its own lights.
-pub const CORNER_R: f64 = 10.0;
-/// The margin outside the window its edges are resized by, while it draws
-/// its own lights and does not fill its place: Part of its surface, with
-/// nothing drawn in it, so that the scroller keeps the window's own edge.
-pub const EDGE: f64 = 6.0;
-// How near a corner a point of the margin resizes the window by the
-// corner.
-const EDGE_CORNER: f64 = 20.0;
 /// Where the picture a drag carries begins, from the pointer: Clear of
 /// the cursor drawn there.
 pub const CARRIED_AT: (i32, i32) = (10, 16);
@@ -77,19 +84,7 @@ pub const CARRIED_AT: (i32, i32) = (10, 16);
 const CARRIED_NAME: f64 = 220.0;
 const COUNT_PAD: f64 = 7.0;
 const COUNT_INSET: f64 = 4.0;
-/// The rows a notch of the wheel moves the list.
-pub const WHEEL_ROWS: i32 = 3;
 
-const STRIP_H: f64 = 46.0;
-const SIDE_W: f64 = 190.0;
-// The room above the sidebar's label.
-const SIDE_TOP: f64 = 8.0;
-// A row's height over its text's, halved.
-const ROW_PAD: f64 = 5.0;
-// The room at the window's sides and between the strip's parts.
-const PAD: f64 = 12.0;
-// A cell's text from its column's edges.
-const CELL: f64 = 10.0;
 // An icon, and the room between it and the name it stands before.
 const ICON: f64 = 16.0;
 const ICON_GAP: f64 = 6.0;
@@ -101,46 +96,8 @@ const PICTURES: usize = 512;
 // The least the Name column is left: The columns beside it give way to
 // keep it this wide.
 const NAME_LEAST: f64 = 200.0;
-// A name typed over is in a field this much wider than its text on either
-// side, with corners this round, and this much lower than its row.
-const NAME_PAD: f64 = 4.0;
-const NAME_R: f64 = 4.0;
-const NAME_INSET: f64 = 2.0;
 // What a folder made here is named until it is named.
 const NEW_FOLDER: &str = "New folder";
-// The box a press on back, forward or up falls in, and the gap between two.
-const BUTTON: f64 = 28.0;
-const BUTTON_GAP: f64 = 2.0;
-const FIELD_H: f64 = 28.0;
-const FIELD_R: f64 = 7.0;
-// A crumb's name from its edges, and the room between two crumbs, where a
-// chevron is.
-const CRUMB_PAD: f64 = 5.0;
-const CRUMB_GAP: f64 = 12.0;
-// The bar a selected row lies on: Its inset from the list's sides and its
-// rounding, the menus' own.
-const BAR_INSET: f64 = 6.0;
-const BAR_R: f64 = 5.0;
-// The list's scroller, its room at the list's right, and the lane down
-// the list's right a press in is the scroller's.
-const SCROLLER_W: f64 = 4.0;
-const SCROLLER_ROOM: f64 = 8.0;
-const SCROLLER_LANE: f64 = 12.0;
-// The scroller is never shorter than this, and keeps this far from the
-// list's ends.
-const SCROLLER_LEAST: f64 = 24.0;
-const SCROLLER_END: f64 = 4.0;
-// The sheet a question is asked on: Its width at most, the corners of its
-// foot, the room between its two lines, and its answers, each as high, at
-// least as wide and with as much room beside its word as this, with this
-// much between two.
-const SHEET_W: f64 = 440.0;
-const SHEET_R: f64 = 10.0;
-const SHEET_LINES: f64 = 4.0;
-const ANSWER_H: f64 = 28.0;
-const ANSWER_LEAST: f64 = 76.0;
-const ANSWER_PAD: f64 = 14.0;
-const ANSWER_GAP: f64 = 8.0;
 // The mark at the status bar's end that stops the job running, and the
 // square drawn in it.
 const STOP: f64 = 16.0;
@@ -151,54 +108,8 @@ const EJECT: f64 = 20.0;
 const EJECT_MARK: f64 = 8.0;
 // How far a press travels before it is a drag.
 const DRAG_SLACK: f64 = 4.0;
-// A name typed toward is begun again after this long without a key.
-const SEEK_PAUSE: Duration = Duration::from_millis(1000);
 // How often the list moves a row under a band held past its end.
 const DRIFT: Duration = Duration::from_millis(40);
-// Two presses in one place this close together are one double press.
-const DOUBLE_PRESS: Duration = Duration::from_millis(400);
-// Text on a selected row's bar.
-const ON_BAR: Rgb = (0.97, 0.97, 0.97);
-
-const UP: u32 = 0xff52;
-const DOWN: u32 = 0xff54;
-const LEFT: u32 = 0xff51;
-const RIGHT: u32 = 0xff53;
-const PAGE_UP: u32 = 0xff55;
-const PAGE_DOWN: u32 = 0xff56;
-const HOME: u32 = 0xff50;
-const END: u32 = 0xff57;
-const RETURN: u32 = 0xff0d;
-const KP_ENTER: u32 = 0xff8d;
-const BACKSPACE: u32 = 0xff08;
-const DELETE: u32 = 0xffff;
-const ESCAPE: u32 = 0xff1b;
-const SPACE: u32 = 0x20;
-const TAB: u32 = 0xff09;
-const BACK_TAB: u32 = 0xfe20;
-const F2: u32 = 0xffbf;
-const F3: u32 = 0xffc0;
-const F4: u32 = 0xffc1;
-const F5: u32 = 0xffc2;
-const F10: u32 = 0xffc7;
-const MENU: u32 = 0xff67;
-
-type Rgb = (f64, f64, f64);
-
-struct Theme {
-    bg: Rgb,
-    fg: Rgb,
-    accent: Rgb,
-    font: String,
-}
-
-/// The modifiers held with a key or a press.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Mods {
-    pub ctrl: bool,
-    pub shift: bool,
-    pub alt: bool,
-}
 
 /// What a key or a press asks of the binary.
 #[derive(Debug, PartialEq, Eq)]
@@ -233,17 +144,6 @@ pub enum Act {
     Menu,
 }
 
-/// Where the menu open hangs: From the bottom-left corner of a rectangle
-/// of the window, to the right and down where it fits there; its panel's
-/// size; and a count that is another whenever it shows something else,
-/// for it to be drawn again by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hang {
-    pub from: (i32, i32, i32, i32),
-    pub size: (i32, i32),
-    pub shown: u64,
-}
-
 // What a row of a menu does.
 enum Pick {
     Ask(Request),
@@ -254,49 +154,8 @@ enum Pick {
 }
 
 // A menu's rows as they are set down, and what each that can be chosen
-// does, by its id.
-#[derive(Default)]
-struct Lines {
-    rows: Vec<menu::Row>,
-    picks: Vec<Pick>,
-}
-
-impl Lines {
-    // A row, dim and never chosen where it does nothing.
-    fn item(&mut self, label: &str, keys: Option<&str>, pick: Option<Pick>) {
-        let disabled = pick.is_none();
-        let id = pick.map_or(u64::MAX, |pick| {
-            self.picks.push(pick);
-            self.picks.len() as u64 - 1
-        });
-        self.rows.push(menu::Row::Item(Item { id, label: label.into(), keys: keys.map(Into::into), disabled, ..Default::default() }));
-    }
-
-    fn line(&mut self) {
-        self.rows.push(menu::Row::Separator);
-    }
-}
-
-// The menu open: What its rows do, and the rectangle of the window it
-// hangs from.
-struct Opened {
-    menu: Menu,
-    picks: Vec<Pick>,
-    from: (i32, i32, i32, i32),
-}
-
-/// A side of the window, or a corner of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edge {
-    Top,
-    Bottom,
-    Left,
-    Right,
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-}
+// does.
+type Lines = window::Lines<Pick>;
 
 /// A part of the window a press can fall on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +212,11 @@ fn answers(question: Question) -> &'static [(&'static str, Option<Answer>)] {
     }
 }
 
+// A question's answers, as its sheet words them.
+fn words(question: Question) -> Vec<&'static str> {
+    answers(question).iter().map(|&(word, _)| word).collect()
+}
+
 // What a sheet says: What is asked, and what an answer to it does.
 fn asked(question: Question) -> (String, &'static str) {
     const TAKEN: &str = "Replace what is here, keep both, or skip what is taken.";
@@ -365,15 +229,6 @@ fn asked(question: Question) -> (String, &'static str) {
     }
 }
 
-// Where a question's sheet is, under the strip, and the left edge and the
-// width of each of its answers.
-struct Sheet {
-    x: f64,
-    w: f64,
-    h: f64,
-    answers: Vec<(f64, f64)>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Which {
     Address,
@@ -384,94 +239,7 @@ enum Which {
 
 // One of the strip's two fields, or a name in the list, while it is typed
 // in.
-struct Field {
-    which: Which,
-    text: String,
-    // The caret, as a byte of the text.
-    caret: usize,
-    // Where what is selected began; the caret is its other end, and
-    // nothing is selected while the two are one.
-    anchor: usize,
-}
-
-impl Field {
-    fn selected(&self) -> std::ops::Range<usize> {
-        self.anchor.min(self.caret)..self.anchor.max(self.caret)
-    }
-
-    fn select_all(&mut self) {
-        (self.anchor, self.caret) = (0, self.text.len());
-    }
-
-    // What is selected taken out of the text: Whether anything was.
-    fn cut(&mut self) -> bool {
-        let selected = self.selected();
-        self.caret = selected.start;
-        self.anchor = selected.start;
-        let any = !selected.is_empty();
-        self.text.replace_range(selected, "");
-        any
-    }
-
-    // A key typed into the field: Whether it changed the text, or none
-    // where the key is not the field's. With Shift the caret's keys select
-    // from where it was; without, they let what is selected go, Left and
-    // Right to the end of it they point at.
-    fn typed(&mut self, sym: u32, text: &str, mods: Mods) -> Option<bool> {
-        let before = self.text[..self.caret].chars().next_back().map(char::len_utf8);
-        let after = self.text[self.caret..].chars().next().map(char::len_utf8);
-        let selected = self.selected();
-        let to = match sym {
-            BACKSPACE | DELETE if !selected.is_empty() => return Some(self.cut()),
-            BACKSPACE => {
-                let len = before?;
-                self.text.replace_range(self.caret - len..self.caret, "");
-                self.caret -= len;
-                self.anchor = self.caret;
-                return Some(true);
-            }
-            DELETE => {
-                let len = after?;
-                self.text.replace_range(self.caret..self.caret + len, "");
-                return Some(true);
-            }
-            // With Ctrl the caret goes a word: To where the one it is in or
-            // after begins, or to where the next does.
-            LEFT if mods.ctrl => {
-                let before = self.text[..self.caret].trim_end_matches(|c: char| !c.is_alphanumeric());
-                before.char_indices().rev().take_while(|&(_, c)| c.is_alphanumeric()).last().map_or(0, |(at, _)| at)
-            }
-            RIGHT if mods.ctrl => {
-                let after = &self.text[self.caret..];
-                let rest = after.trim_start_matches(char::is_alphanumeric).trim_start_matches(|c: char| !c.is_alphanumeric());
-                self.text.len() - rest.len()
-            }
-            LEFT if !mods.shift && !selected.is_empty() => selected.start,
-            RIGHT if !mods.shift && !selected.is_empty() => selected.end,
-            LEFT => self.caret - before.unwrap_or(0),
-            RIGHT => self.caret + after.unwrap_or(0),
-            HOME => 0,
-            END => self.text.len(),
-            _ if mods.ctrl && sym | 0x20 == 'a' as u32 => {
-                self.select_all();
-                return Some(false);
-            }
-            _ if !mods.ctrl && !mods.alt && !text.is_empty() && !text.chars().any(char::is_control) => {
-                self.cut();
-                self.text.insert_str(self.caret, text);
-                self.caret += text.len();
-                self.anchor = self.caret;
-                return Some(true);
-            }
-            _ => return None,
-        };
-        self.caret = to;
-        if !mods.shift {
-            self.anchor = to;
-        }
-        Some(false)
-    }
-}
+type Field = window::Field<Which>;
 
 // A crumb of the address: A folder's name, the folder, and where across
 // the window it is drawn.
@@ -581,17 +349,17 @@ pub struct View {
     size_w: f64,
     // The places' width: None of it where the config shows none.
     side: f64,
+    // The row of the places' side the keys are on, the places counted
+    // before the drives, while Tab has taken them there from the list.
+    side_at: Option<usize>,
     // The columns beside Name, as the config orders them.
     beside: [Option<Column>; 3],
     // The icons of the theme the config names, and where themes are
     // looked for.
     icons: Icons,
     dirs: Dirs,
-    // The menus' look, the bar's own, and the menu open.
-    menu_style: menu::Style,
-    menu: Option<Opened>,
-    // Counts what the menus have shown.
-    shown: u64,
+    // The menus, drawn as the bar's are, and the one open.
+    menus: Menus<Pick>,
     // The clipboard holds files a paste brings.
     can_paste: bool,
     // The thumbnails drawn, each with the surface it is drawn from, by
@@ -617,12 +385,7 @@ impl View {
     // A view in the colours, the font, the places and the columns of
     // `config`, drawing `icons`.
     fn made(config: &Config, dirs: Dirs, icons: Icons) -> Result<Self, String> {
-        let theme = Theme {
-            bg: torrentius::parse_hex(&config.bar.bg),
-            fg: torrentius::parse_hex(&config.bar.fg),
-            accent: torrentius::parse_hex(&config.appearance.accent),
-            font: config.font.default.clone(),
-        };
+        let theme = Theme::of(config);
         let (_surface, cr) = torrentius::new_surface(1, 1)?;
         let layout = text_layout(&cr, &theme.font)?;
         let measure = |text: &str| {
@@ -669,12 +432,11 @@ impl View {
             kind_w,
             size_w,
             side: if config.gnosis.places { SIDE_W } else { 0.0 },
+            side_at: None,
             beside,
             icons,
             dirs,
-            menu_style: menu::Style::from_config(config)?,
-            menu: None,
-            shown: 0,
+            menus: Menus::new(config)?,
             can_paste: false,
             pictures: RefCell::default(),
         })
@@ -689,11 +451,11 @@ impl View {
         let fresh = Self::made(config, self.dirs.clone(), Icons::default())?;
         self.theme = fresh.theme;
         self.icons.theme(&config.appearance.icon_theme);
-        self.menu_style = fresh.menu_style;
-        self.menu = None;
+        self.menus.restyle(fresh.menus);
         self.measure = fresh.measure;
         (self.text_h, self.date_w, self.kind_w, self.size_w) = (fresh.text_h, fresh.date_w, fresh.kind_w, fresh.size_w);
         (self.side, self.beside) = (fresh.side, fresh.beside);
+        self.side_at = self.side_at.filter(|_| self.side > 0.0);
         self.drag = None;
         self.target = None;
         Ok(())
@@ -716,23 +478,7 @@ impl View {
     /// it resizes it by; none for a point of the window or one farther
     /// from it than the margin is wide.
     pub fn edge(&self, x: f64, y: f64) -> Option<Edge> {
-        let (w, h) = (self.width, self.height);
-        let within = |at: f64, size: f64| (0.0..size).contains(&at);
-        if (within(x, w) && within(y, h)) || !within(x + EDGE, w + 2.0 * EDGE) || !within(y + EDGE, h + 2.0 * EDGE) {
-            return None;
-        }
-        let (left, right) = (x < EDGE_CORNER, x >= w - EDGE_CORNER);
-        let (top, bottom) = (y < EDGE_CORNER, y >= h - EDGE_CORNER);
-        Some(match (top, bottom, left, right) {
-            (true, _, true, _) => Edge::TopLeft,
-            (true, _, _, true) => Edge::TopRight,
-            (_, true, true, _) => Edge::BottomLeft,
-            (_, true, _, true) => Edge::BottomRight,
-            _ if y < 0.0 => Edge::Top,
-            _ if y >= h => Edge::Bottom,
-            _ if x < 0.0 => Edge::Left,
-            _ => Edge::Right,
-        })
+        window::edge(self.width, self.height, x, y)
     }
 
     pub fn set_focused(&mut self, focused: bool) {
@@ -755,8 +501,12 @@ impl View {
         // Nothing is dragged under a question, and no menu is open.
         if snapshot.asks.is_some() {
             self.drag = None;
-            self.menu = None;
+            self.menus.close();
         }
+        // The keys on the places' side stay on a row it has: On its last
+        // where a drive was pulled from under them.
+        let side_rows = snapshot.places.len() + snapshot.drives.len();
+        self.side_at = self.side_at.filter(|_| side_rows > 0).map(|at| at.min(side_rows - 1));
         // The name typed over is the cursor's entry's: Where the cursor is
         // on another, or on none, it is let go.
         let on = snapshot.cursor.map(|row| snapshot.row(row).name);
@@ -818,8 +568,7 @@ impl View {
 
     // The left edges of back, forward and up.
     fn buttons(&self) -> [f64; 3] {
-        let lead = if self.framed { PAD } else { titlebar::LIGHTS_W + 4.0 };
-        [0.0, 1.0, 2.0].map(|n| lead + n * (BUTTON + BUTTON_GAP))
+        window::buttons(self.framed)
     }
 
     // The left edge and the width of the address and of the search.
@@ -873,22 +622,7 @@ impl View {
 
     // The sheet `question` is asked on, its answers set from its right.
     fn sheet(&self, question: Question) -> Sheet {
-        let w = SHEET_W.min(self.width - 2.0 * PAD);
-        let x = ((self.width - w) / 2.0).round();
-        let h = PAD + 2.0 * self.text_h + SHEET_LINES + PAD + ANSWER_H + PAD;
-        let mut right = x + w - PAD;
-        let mut set: Vec<(f64, f64)> = answers(question)
-            .iter()
-            .rev()
-            .map(|(word, _)| {
-                self.measure.set_text(word);
-                let w = (self.measure.pixel_size().0 as f64 + 2.0 * ANSWER_PAD).max(ANSWER_LEAST);
-                right -= w + ANSWER_GAP;
-                (right + ANSWER_GAP, w)
-            })
-            .collect();
-        set.reverse();
-        Sheet { x, w, h, answers: set }
+        Sheet::of(&self.measure, self.width, self.text_h, &words(question))
     }
 
     // The answer chosen on a question's sheet: The one it opens on, its
@@ -922,10 +656,7 @@ impl View {
         // Under a question its sheet is all there is to press, but for the
         // lights and the strip the window is held by.
         if let Some(question) = snapshot.asks {
-            let sheet = self.sheet(question);
-            if (sheet.x..sheet.x + sheet.w).contains(&x) && (STRIP_H..STRIP_H + sheet.h).contains(&y) {
-                let top = STRIP_H + sheet.h - PAD - ANSWER_H;
-                let answer = sheet.answers.iter().position(|&(left, w)| (left..left + w).contains(&x)).filter(|_| (top..top + ANSWER_H).contains(&y));
+            if let Some(answer) = self.sheet(question).at(x, y) {
                 return Some(answer.map_or(Part::Sheet, Part::Answer));
             }
             if y >= STRIP_H {
@@ -987,7 +718,7 @@ impl View {
         }
         if let Some((left, w, mid)) = self.name_field(snapshot)
             && (left..left + w).contains(&x)
-            && (y - mid).abs() <= row_h / 2.0 - NAME_INSET
+            && (y - mid).abs() <= row_h / 2.0 - TYPED_INSET
         {
             return Some(Part::Name);
         }
@@ -1017,48 +748,24 @@ impl View {
             named.push((part.as_os_str().to_string_lossy().into_owned(), at.clone()));
         }
 
-        let width = |name: &str| {
-            self.measure.set_text(name);
-            self.measure.pixel_size().0 as f64 + 2.0 * CRUMB_PAD
-        };
-        let widths: Vec<f64> = named.iter().map(|(name, _)| width(name)).collect();
-        let room = w - 2.0 * CELL + CRUMB_PAD;
         // The last crumbs that fit, the folder shown always among them.
-        let mut first = named.len() - 1;
-        let mut taken = widths[first];
-        while first > 0 && taken + CRUMB_GAP + widths[first - 1] <= room {
-            first -= 1;
-            taken += CRUMB_GAP + widths[first];
-        }
-        let mut x = left + CELL - CRUMB_PAD;
-        let mut crumbs = Vec::with_capacity(named.len() - first);
-        for (nth, ((name, dir), w)) in named.into_iter().zip(widths).enumerate().skip(first) {
-            let w = w.min(room);
-            crumbs.push(Crumb { name, dir, x, w, nth });
-            x += w + CRUMB_GAP;
-        }
-        crumbs
+        let placed = window::crumbs(&self.measure, named.iter().map(|(name, _)| name.as_str()), left, w);
+        let first = named.len() - placed.len();
+        named.into_iter().skip(first).zip(placed).map(|((name, dir), (nth, x, w))| Crumb { name, dir, x, w, nth }).collect()
     }
 
     // The scroller's top and its length, where the listing is longer than
     // the list.
     fn scroller(&self, snapshot: &Snapshot) -> Option<(f64, f64)> {
-        let (visible, track) = (self.visible(), self.list_bottom() - self.list_top() - 2.0 * SCROLLER_END);
-        let unseen = snapshot.len().checked_sub(visible).filter(|&unseen| unseen > 0)?;
-        let length = (track * visible as f64 / snapshot.len() as f64).max(SCROLLER_LEAST).min(track);
-        Some((self.list_top() + SCROLLER_END + (track - length) * self.top as f64 / unseen as f64, length))
+        window::scroller(self.list_top(), self.list_bottom(), self.visible(), snapshot.len(), self.top)
     }
 
     // The list scrolled to where the scroller's top is this far down the
     // window.
     fn scroll_to(&mut self, y: f64, snapshot: &Snapshot) -> Act {
-        let Some((_, length)) = self.scroller(snapshot) else {
+        let Some(top) = window::scrolled_to(self.list_top(), self.list_bottom(), self.visible(), snapshot.len(), self.top, y) else {
             return Act::None;
         };
-        let room = self.list_bottom() - self.list_top() - 2.0 * SCROLLER_END - length;
-        let unseen = snapshot.len().saturating_sub(self.visible());
-        let along = if room > 0.0 { ((y - self.list_top() - SCROLLER_END) / room).clamp(0.0, 1.0) } else { 0.0 };
-        let top = (along * unseen as f64).round() as usize;
         if top == self.top {
             return Act::None;
         }
@@ -1177,23 +884,18 @@ impl View {
 
     /// The menu open: Its rows, and the one chosen.
     pub fn menu(&self) -> Option<&Menu> {
-        self.menu.as_ref().map(|open| &open.menu)
+        self.menus.menu()
     }
 
     /// Where the menu open hangs, and its size.
     pub fn hung(&self) -> Option<Hang> {
-        self.menu.as_ref().map(|open| Hang { from: open.from, size: (open.menu.w, open.menu.height()), shown: self.shown })
+        self.menus.hung()
     }
 
     /// The menu open, drawn from the top-left of `cr` with its shadow round
     /// it: Its panel `menu::MARGIN` in from every edge.
     pub fn draw_menu(&self, cr: &cairo::Context) -> Result<(), String> {
-        let Some(open) = self.menu.as_ref() else {
-            return Ok(());
-        };
-        let drawn = open.menu.draw(&self.menu_style)?;
-        cr.set_source_surface(&drawn, 0.0, 0.0).map_err(|e| format!("the menu: {e}"))?;
-        cr.paint().map_err(|e| format!("the menu: {e}"))
+        self.menus.draw(cr)
     }
 
     /// The right button pressed at a point: The menu of what it falls on,
@@ -1226,6 +928,7 @@ impl View {
         };
         self.sought = None;
         self.drag = None;
+        self.side_at = None;
         let hung = self.hang((x, y, 1.0, 1.0), lines, false);
         [first, given].into_iter().flatten().fold(hung, |then, request| Act::Then(request, Box::new(then)))
     }
@@ -1233,37 +936,21 @@ impl View {
     /// The pointer over the menu open, at a point of its panel: The row
     /// under it is chosen.
     pub fn menu_over(&mut self, x: i32, y: i32) {
-        let Some(open) = self.menu.as_mut() else {
-            return;
-        };
-        let over = open.menu.item_at(x, y);
-        if over.is_some() && over != open.menu.selected {
-            open.menu.selected = over;
-            self.shown += 1;
-        }
+        self.menus.over(x, y);
     }
 
     /// A press on the menu open, at a point of its panel: On a row it picks
     /// it, elsewhere on the panel it does nothing, and off the panel it
     /// closes the menu.
     pub fn menu_press(&mut self, x: i32, y: i32, snapshot: &Snapshot) -> Act {
-        let Some(open) = self.menu.as_ref() else {
-            return Act::None;
-        };
-        match open.menu.item_at(x, y) {
-            Some(index) => self.pick(index, snapshot),
-            None if open.menu.contains(x, y) => Act::None,
-            None => {
-                self.menu = None;
-                Act::None
-            }
-        }
+        let pick = self.menus.press(x, y);
+        self.picked(pick, snapshot)
     }
 
     /// The menu open closed from outside it: Let go by the compositor, or
     /// by a press on the window.
     pub fn unmenu(&mut self) {
-        self.menu = None;
+        self.menus.close();
     }
 
     /// The clipboard's text, for the field typed in: Its first line, in
@@ -1272,14 +959,9 @@ impl View {
         let Some(field) = self.field.as_mut() else {
             return Act::None;
         };
-        let line: String = text.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
-        if line.is_empty() {
+        if !field.paste(text) {
             return Act::None;
         }
-        field.cut();
-        field.text.insert_str(field.caret, &line);
-        field.caret += line.len();
-        field.anchor = field.caret;
         if field.which == Which::Search { Act::Ask(Request::Filter(field.text.clone())) } else { Act::Dirty }
     }
 
@@ -1358,7 +1040,7 @@ impl View {
         };
         // All of it selected, as Explorer's address is: What is typed
         // takes its place.
-        self.field = Some(Field { which, caret: text.len(), anchor: 0, text });
+        self.field = Some(Field::over(which, text));
     }
 
     // The cursor's entry's name, to type over where it is drawn: All of a
@@ -1396,14 +1078,14 @@ impl View {
         self.field.as_ref().filter(|field| field.which == Which::Name)?;
         let shown = snapshot.cursor?.checked_sub(self.top).filter(|&shown| shown <= self.visible())?;
         let (_, name_x, name_w) = self.columns()[0];
-        let (left, w) = (name_x + BAR_INSET + CELL + self.lead() - NAME_PAD, name_w - BAR_INSET - 2.0 * CELL - self.lead() + 2.0 * NAME_PAD);
+        let (left, w) = (name_x + BAR_INSET + CELL + self.lead() - TYPED_PAD, name_w - BAR_INSET - 2.0 * CELL - self.lead() + 2.0 * TYPED_PAD);
         Some((left, w, self.list_top() + (shown as f64 + 0.5) * self.row_height()))
     }
 
     // Where the text of the field typed in begins, and the room it has.
     fn typed_room(&self, snapshot: &Snapshot) -> Option<(f64, f64)> {
         match self.field.as_ref()?.which {
-            Which::Name => self.name_field(snapshot).map(|(left, w, _)| (left + NAME_PAD, w - 2.0 * NAME_PAD)),
+            Which::Name => self.name_field(snapshot).map(|(left, w, _)| (left + TYPED_PAD, w - 2.0 * TYPED_PAD)),
             which => {
                 let (left, w) = self.fields()[(which == Which::Search) as usize];
                 Some((left + CELL, w - 2.0 * CELL))
@@ -1417,13 +1099,7 @@ impl View {
     fn caret_at(&self, x: f64, snapshot: &Snapshot) -> Option<usize> {
         let field = self.field.as_ref()?;
         let (left, room) = self.typed_room(snapshot)?;
-        let scale = pango::SCALE as f64;
-        self.measure.set_text(&field.text);
-        let caret = self.measure.index_to_pos(field.caret as i32).x() as f64 / scale;
-        let from = left - (caret - room + 1.0).max(0.0);
-        let (_, index, trailing) = self.measure.xy_to_index(((x - from) * scale) as i32, 0);
-        let at = (index.max(0) as usize).min(field.text.len());
-        Some(at + field.text[at..].chars().take(trailing.max(0) as usize).map(char::len_utf8).sum::<usize>())
+        Some(field.at(&self.measure, left, room, x))
     }
 
     /// The left button pressed at a point.
@@ -1455,7 +1131,10 @@ impl View {
         if left {
             self.field = None;
         }
-        let quiet = if left { Act::Dirty } else { Act::None };
+        // A press on anything but the strip takes the keys back from the
+        // places' side.
+        let unsided = !matches!(part, Some(Part::Light(_) | Part::Strip) | None) && self.side_at.take().is_some();
+        let quiet = if left || unsided { Act::Dirty } else { Act::None };
         self.sought = None;
         self.drag = None;
         let strip_again = self.strip_pressed.take().is_some_and(|at| now.duration_since(at) <= DOUBLE_PRESS);
@@ -1752,8 +1431,10 @@ impl View {
 
     /// A key pressed: Its keysym, and the text it types.
     pub fn key(&mut self, sym: u32, text: &str, mods: Mods, now: Instant, snapshot: &Snapshot) -> Act {
-        if self.menu.is_some() {
-            return self.menu_key(sym, snapshot);
+        // A menu open takes every key.
+        if self.menus.is_open() {
+            let pick = self.menus.key(sym);
+            return self.picked(pick, snapshot);
         }
         // Any key but one typed toward a name ends the name.
         let sought = self.sought.take();
@@ -1821,12 +1502,57 @@ impl View {
             };
         }
 
+        // A letter with Ctrl or Alt, in either case.
+        let letter = char::from_u32(sym | 0x20).filter(|c| c.is_ascii_lowercase() && (0x41..=0x7a).contains(&sym));
+        // Tab takes the keys from the list to the places' side, to the row
+        // of the folder shown where it has one, and Tab again brings them
+        // back. With Ctrl or Alt it is another program's key.
+        let side_rows = if self.side > 0.0 { snapshot.places.len() + snapshot.drives.len() } else { 0 };
+        if matches!(sym, TAB | BACK_TAB) && !mods.ctrl && !mods.alt {
+            let to = (self.side_at.is_none() && side_rows > 0).then(|| self.side_shown(snapshot));
+            if to == self.side_at {
+                return Act::None;
+            }
+            self.side_at = to;
+            return Act::Dirty;
+        }
+        // On the places' side Up and Down go along the places and the
+        // drives, Return opens the one the keys are on, mounting a drive
+        // that is not mounted, Menu hangs its menu and Escape gives the keys
+        // back. What goes between folders, reads the one shown again, enters
+        // a field or closes the window does so from here too; the list's
+        // own keys wait for the list.
+        if let Some(at) = self.side_at.filter(|_| side_rows > 0).map(|at| at.min(side_rows - 1)) {
+            match sym {
+                UP | DOWN if !mods.alt => {
+                    let to = if sym == UP { at.saturating_sub(1) } else { (at + 1).min(side_rows - 1) };
+                    self.side_at = Some(to);
+                    return if to == at { Act::None } else { Act::Dirty };
+                }
+                RETURN | KP_ENTER => {
+                    return Act::Ask(match at.checked_sub(snapshot.places.len()) {
+                        None => Request::Open(snapshot.places[at].dir.clone()),
+                        Some(drive) => Request::Drive(snapshot.drives[drive].object.clone()),
+                    });
+                }
+                MENU => return self.side_menu(at, snapshot),
+                F10 if mods.shift => return self.side_menu(at, snapshot),
+                ESCAPE => {
+                    self.side_at = None;
+                    return Act::Dirty;
+                }
+                UP | LEFT | RIGHT if mods.alt => {}
+                BACKSPACE | F3 | F4 | F5 => {}
+                _ if mods.alt && letter == Some('d') => {}
+                _ if mods.ctrl && matches!(letter, Some('l' | 'f' | 'e' | 'h' | 'r' | 'w')) => {}
+                _ => return Act::None,
+            }
+        }
+
         // With Ctrl the cursor moves alone, and Space puts its row in or
         // out of what is selected.
         let step = |by: isize| Act::Ask(if mods.ctrl && !mods.shift { Request::Move { by } } else { Request::Step { by, extend: mods.shift } });
         let page = self.visible().saturating_sub(1).max(1) as isize;
-        // A letter with Ctrl or Alt, in either case.
-        let letter = char::from_u32(sym | 0x20).filter(|c| c.is_ascii_lowercase() && (0x41..=0x7a).contains(&sym));
         match sym {
             UP if mods.alt => Act::Ask(Request::Up),
             LEFT if mods.alt => Act::Ask(Request::Back),
@@ -1894,9 +1620,20 @@ impl View {
         }
     }
 
+    // A field entered by its key, from the list or from the places' side:
+    // The keys are the field's, and the list's after it.
     fn focus(&mut self, which: Which, snapshot: &Snapshot) -> Act {
+        self.side_at = None;
         self.edit(which, snapshot);
         Act::Dirty
+    }
+
+    // The row of the places' side that is the folder shown, a place or a
+    // drive it is on, or the first.
+    fn side_shown(&self, snapshot: &Snapshot) -> usize {
+        let place = snapshot.places.iter().position(|place| place.dir == snapshot.dir);
+        let drive = || snapshot.drives.iter().position(|drive| drive.mount.as_deref().is_some_and(|mount| drives::on_mount(&snapshot.dir, mount)));
+        place.or_else(|| drive().map(|drive| snapshot.places.len() + drive)).unwrap_or(0)
     }
 
     // A folder made by the first name of Explorer's that none here has, and
@@ -1905,31 +1642,6 @@ impl View {
         let name = (1..).map(|n| if n == 1 { NEW_FOLDER.to_string() } else { format!("{NEW_FOLDER} {n}") }).find(|name| !snapshot.named(name)).unwrap_or_default();
         self.arriving = Some((snapshot.dir.clone(), name.clone()));
         Act::Ask(Request::NewFolder(name))
-    }
-
-    // A key while a menu is open, which takes them all: Up and Down choose
-    // among its rows, Return picks the one chosen and Escape closes it.
-    fn menu_key(&mut self, sym: u32, snapshot: &Snapshot) -> Act {
-        let Some(open) = self.menu.as_mut() else {
-            return Act::None;
-        };
-        match sym {
-            UP | DOWN => {
-                let was = open.menu.selected;
-                open.menu.step(sym == DOWN);
-                self.shown += (open.menu.selected != was) as u64;
-                Act::None
-            }
-            RETURN | KP_ENTER => match open.menu.selected {
-                Some(index) => self.pick(index, snapshot),
-                None => Act::None,
-            },
-            ESCAPE => {
-                self.menu = None;
-                Act::None
-            }
-            _ => Act::None,
-        }
     }
 
     // The menu of what is selected, as Shift+F10 opens it: Hung under the
@@ -1952,30 +1664,28 @@ impl View {
         }
     }
 
+    // The menu of the row of the places' side the keys are on, a place's or
+    // a drive's: Hung under the row from where its icon begins, its first
+    // row chosen.
+    fn side_menu(&mut self, at: usize, snapshot: &Snapshot) -> Act {
+        let row_h = self.row_height();
+        let (lines, top) = match at.checked_sub(snapshot.places.len()) {
+            None => (self.place_menu(at, snapshot), self.places_top() + at as f64 * row_h),
+            Some(drive) => (self.drive_menu(drive, snapshot), self.drives_top(snapshot) + drive as f64 * row_h),
+        };
+        self.hang((BAR_INSET + CELL, top, 1.0, row_h), lines, true)
+    }
+
     // A menu of these rows hung from a rectangle of the window, its first
     // row chosen where a key opened it.
     fn hang(&mut self, from: (f64, f64, f64, f64), lines: Lines, by_key: bool) -> Act {
-        let Ok(mut menu) = Menu::new(&self.menu_style, (0, 0), (0, u16::MAX as u32), lines.rows) else {
-            return Act::None;
-        };
-        if by_key {
-            menu.step(true);
-        }
-        let (x, y, w, h) = from;
-        let from = (x.floor() as i32, y.floor() as i32, w.round().max(1.0) as i32, h.round().max(1.0) as i32);
-        self.shown += 1;
-        self.menu = Some(Opened { menu, picks: lines.picks, from });
-        Act::Menu
+        if self.menus.hang(from, lines, by_key) { Act::Menu } else { Act::None }
     }
 
-    // The row of the menu open at `index` picked: The menu closes, and what
-    // the row stands for is done.
-    fn pick(&mut self, index: usize, snapshot: &Snapshot) -> Act {
-        let Some(open) = self.menu.take_if(|open| open.menu.item(index).is_some()) else {
-            return Act::None;
-        };
-        let id = open.menu.item(index).map_or(usize::MAX, |item| item.id as usize);
-        match open.picks.into_iter().nth(id) {
+    // What the row picked of a menu stands for, done: The menu has closed
+    // on it.
+    fn picked(&mut self, pick: Option<Pick>, snapshot: &Snapshot) -> Act {
+        match pick {
             Some(Pick::Ask(request)) => Act::Ask(request),
             Some(Pick::Copy { cut }) => Act::Copy { cut },
             Some(Pick::Paste(into)) => Act::Paste(into),
@@ -1986,13 +1696,17 @@ impl View {
     }
 
     // A row's menu: Opened, cut, copied, trashed and renamed as Explorer's
-    // rows are, and a folder's pasted into. A row among several selected is
-    // not renamed, which is one name's.
+    // rows are, a folder's pasted into and an archive's extracted, with
+    // every other archive selected beside it. A row among several selected
+    // is not renamed, which is one name's.
     fn row_menu(&self, row: usize, snapshot: &Snapshot) -> Lines {
         let entry = snapshot.row(row);
         let among = entry.selected && snapshot.selected > 1;
         let mut lines = Lines::default();
         lines.item("Open", Some("Return"), Some(Pick::Ask(Request::Activate { row, rows: snapshot.rows })));
+        if entry.kind == Kind::File && archive::stem(entry.name).is_some() {
+            lines.item("Extract", None, Some(Pick::Ask(Request::Extract)));
+        }
         lines.line();
         lines.item("Cut", Some("Ctrl+X"), Some(Pick::Copy { cut: true }));
         lines.item("Copy", Some("Ctrl+C"), Some(Pick::Copy { cut: false }));
@@ -2117,49 +1831,8 @@ impl View {
     // window gone dim: The question, what an answer to it does, and its
     // answers, the one chosen in the accent.
     fn draw_sheet(&self, cr: &cairo::Context, layout: &pango::Layout, question: Question) {
-        let Theme { bg, fg, accent, .. } = self.theme;
-        let sheet = self.sheet(question);
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.34);
-        cr.rectangle(0.0, STRIP_H, self.width, self.height - STRIP_H);
-        let _ = cr.fill();
-        // Its foot's corners are round, and its head is the strip's edge.
-        let _ = cr.save();
-        cr.rectangle(sheet.x - 1.0, STRIP_H, sheet.w + 2.0, sheet.h + 1.0);
-        cr.clip();
-        torrentius::rounded_rect(cr, sheet.x, STRIP_H - SHEET_R, sheet.w, sheet.h + SHEET_R, SHEET_R);
-        ink(cr, mix(bg, fg, 0.09), 1.0);
-        let _ = cr.fill_preserve();
-        cr.set_line_width(1.0);
-        ink(cr, fg, 0.16);
-        let _ = cr.stroke();
-        let _ = cr.restore();
-
         let (said, more) = asked(question);
-        let (x, room, line) = (sheet.x + PAD + 2.0, sheet.w - 2.0 * PAD - 4.0, STRIP_H + PAD + self.text_h / 2.0);
-        let weight = pango::AttrList::new();
-        weight.insert(pango::AttrInt::new_weight(pango::Weight::Semibold));
-        layout.set_attributes(Some(&weight));
-        ink(cr, fg, 0.96);
-        show(cr, layout, &said, x, line, room, pango::EllipsizeMode::End, pango::Alignment::Left);
-        layout.set_attributes(None);
-        ink(cr, fg, 0.66);
-        show(cr, layout, more, x, line + self.text_h + SHEET_LINES, room, pango::EllipsizeMode::End, pango::Alignment::Left);
-
-        let (top, chosen) = (STRIP_H + sheet.h - PAD - ANSWER_H, self.chosen(question));
-        for (n, (&(left, w), (word, _))) in sheet.answers.iter().zip(answers(question)).enumerate() {
-            torrentius::rounded_rect(cr, left, top, w, ANSWER_H, FIELD_R);
-            if n == chosen { ink(cr, accent, 1.0) } else { ink(cr, mix(bg, fg, 0.2), 1.0) }
-            let _ = cr.fill();
-            if n == chosen { ink(cr, ON_BAR, 1.0) } else { ink(cr, fg, 0.92) }
-            show(cr, layout, word, left, top + ANSWER_H / 2.0, w, pango::EllipsizeMode::End, pango::Alignment::Center);
-        }
-    }
-
-    // A line between two parts of the window.
-    fn line(&self, cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64) {
-        ink(cr, self.theme.fg, 0.12);
-        cr.rectangle(x, y, w, h);
-        let _ = cr.fill();
+        self.sheet(question).draw(cr, layout, &self.theme, (self.width, self.height), self.text_h, &said, more, &words(question), self.chosen(question));
     }
 
     fn draw_list(&self, cr: &cairo::Context, layout: &pango::Layout, snapshot: &Snapshot) {
@@ -2171,41 +1844,32 @@ impl View {
         cr.rectangle(left, top, w, bottom - top);
         cr.clip();
 
+        // The list has the keys in a window that has the keyboard, unless
+        // the places' side has taken them.
+        let keyed = self.focused && self.side_at.is_none();
         let end = (self.top + self.visible() + 1).min(snapshot.len());
         for row in self.top..end {
             let y = top + (row - self.top) as f64 * row_h;
             let mid = y + row_h / 2.0;
             let entry = snapshot.row(row);
             if row % 2 == 1 {
-                ink(cr, fg, 0.03);
-                cr.rectangle(left, y, w, row_h);
-                let _ = cr.fill();
+                window::stripe(cr, &self.theme, left, y, w, row_h);
             }
-            // A selected row lies on a bar of the accent, grey in a window
-            // that has not the keyboard; the cursor's row, where it is not
+            // A selected row lies on a bar of the accent, grey where the
+            // list has not the keys; the cursor's row, where it is not
             // selected, is ringed.
-            let bar = || torrentius::rounded_rect(cr, left + BAR_INSET, y + 1.0, w - BAR_INSET - SCROLLER_ROOM, row_h - 2.0, BAR_R);
+            let bar = |mark: Mark| window::mark(cr, &self.theme, mark, left + BAR_INSET, y, w - BAR_INSET - SCROLLER_ROOM, row_h);
             if entry.selected {
-                bar();
-                if self.focused { ink(cr, accent, 1.0) } else { ink(cr, fg, 0.16) }
-                let _ = cr.fill();
+                bar(Mark::Chosen { keyed });
             } else if snapshot.cursor == Some(row) {
-                bar();
-                ink(cr, accent, 0.8);
-                cr.set_line_width(1.0);
-                let _ = cr.stroke();
+                bar(Mark::Ringed);
             }
             // The folder a drag would be dropped into is ringed, on a
             // ground of the accent.
             if self.target.as_ref().is_some_and(|target| target.on == Part::Row(row)) && !entry.selected {
-                bar();
-                ink(cr, accent, 0.22);
-                let _ = cr.fill_preserve();
-                ink(cr, accent, 1.0);
-                cr.set_line_width(1.5);
-                let _ = cr.stroke();
+                bar(Mark::Target);
             }
-            let on_bar = entry.selected && self.focused;
+            let on_bar = entry.selected && keyed;
             let text = if on_bar { ON_BAR } else { fg };
             // What was cut is drawn faint until it is pasted.
             let faint = if !self.cut.is_empty() && self.cut.contains(&snapshot.path(row)) { 0.4 } else { 1.0 };
@@ -2237,17 +1901,7 @@ impl View {
                 && let Some((field_x, field_w, _)) = self.name_field(snapshot)
             {
                 layout.set_attributes(None);
-                torrentius::rounded_rect(cr, field_x, y + NAME_INSET, field_w, row_h - 2.0 * NAME_INSET, NAME_R);
-                ink(cr, self.theme.bg, 1.0);
-                let _ = cr.fill_preserve();
-                cr.set_line_width(1.0);
-                ink(cr, accent, 1.0);
-                let _ = cr.stroke();
-                let _ = cr.save();
-                cr.rectangle(field_x + NAME_PAD, y, field_w - 2.0 * NAME_PAD, row_h);
-                cr.clip();
-                self.draw_typed(cr, layout, field, field_x + NAME_PAD, field_w - 2.0 * NAME_PAD, mid);
-                let _ = cr.restore();
+                field.draw_over(cr, layout, &self.theme, field_x, y, field_w, row_h);
             } else {
                 ink(cr, if entry.kind == Kind::Folder && !on_bar && icon.is_none() { accent } else { text }, faint);
                 show(cr, layout, entry.name, name_x, mid, name_w, pango::EllipsizeMode::Middle, pango::Alignment::Left);
@@ -2306,9 +1960,7 @@ impl View {
 
         // The scroller: How much of the listing is in sight, and where.
         if let Some((y, length)) = self.scroller(snapshot) {
-            torrentius::rounded_rect(cr, self.width - SCROLLER_W - 3.0, y, SCROLLER_W, length, SCROLLER_W / 2.0);
-            ink(cr, fg, 0.28);
-            let _ = cr.fill();
+            window::draw_scroller(cr, &self.theme, self.width, y, length);
         }
         let _ = cr.restore();
     }
@@ -2341,21 +1993,18 @@ impl View {
                 chevron(cr, at, mid, 3.5, if snapshot.order.descending { Toward::Down } else { Toward::Up });
             }
             if column != Column::Name {
-                self.line(cr, x, y + 6.0, 1.0, row_h - 12.0);
+                window::line(cr, &self.theme, x, y + 6.0, 1.0, row_h - 12.0);
             }
         }
-        self.line(cr, self.side, y + row_h - 1.0, self.width - self.side, 1.0);
+        window::line(cr, &self.theme, self.side, y + row_h - 1.0, self.width - self.side, 1.0);
     }
 
     // The status bar: How many items are listed and selected, and at its
     // right what is being read or could not be done.
     fn draw_status(&self, cr: &cairo::Context, layout: &pango::Layout, snapshot: &Snapshot) {
-        let Theme { bg, fg, accent, .. } = self.theme;
+        let Theme { fg, accent, .. } = self.theme;
         let (y, h) = (self.list_bottom(), self.status_h());
-        ink(cr, mix(bg, fg, 0.035), 1.0);
-        cr.rectangle(self.side, y, self.width - self.side, h);
-        let _ = cr.fill();
-        self.line(cr, self.side, y, self.width - self.side, 1.0);
+        window::status(cr, &self.theme, self.side, y, self.width - self.side, h);
 
         let items = |n: usize| if n == 1 { "1 item".to_string() } else { format!("{n} items") };
         let mut left = items(snapshot.len());
@@ -2394,21 +2043,21 @@ impl View {
         show(cr, layout, right, x + taken, mid, room - taken, pango::EllipsizeMode::End, pango::Alignment::Right);
     }
 
-    // The places, the one shown lying on a bar.
+    // The places, the one shown lying on a bar and the one the keys are on
+    // ringed.
     fn draw_side(&self, cr: &cairo::Context, layout: &pango::Layout, snapshot: &Snapshot) {
         if self.side <= 0.0 {
             return;
         }
-        let Theme { bg, fg, accent, .. } = self.theme;
+        let fg = self.theme.fg;
         let row_h = self.row_height();
-        ink(cr, mix(bg, fg, 0.035), 1.0);
-        cr.rectangle(0.0, STRIP_H, self.side, self.height - STRIP_H);
-        let _ = cr.fill();
-        self.line(cr, self.side - 1.0, STRIP_H, 1.0, self.height - STRIP_H);
+        window::side(cr, &self.theme, self.side, self.height);
 
         let (x, room) = (BAR_INSET + CELL, self.side - 2.0 * (BAR_INSET + CELL));
-        ink(cr, fg, 0.5);
-        show(cr, layout, "Places", x, STRIP_H + SIDE_TOP + row_h / 2.0, room, pango::EllipsizeMode::End, pango::Alignment::Left);
+        // A row's bar: The row the keys are on is ringed, as the list's
+        // cursor is.
+        let bar = |mark: Mark, y: f64| window::mark(cr, &self.theme, mark, BAR_INSET, y, self.side - 2.0 * BAR_INSET, row_h);
+        window::side_label(cr, layout, &self.theme, self.side, "Places", STRIP_H + SIDE_TOP + row_h / 2.0);
         for (place, at) in snapshot.places.iter().zip(0..) {
             let y = self.places_top() + at as f64 * row_h;
             if y + row_h > self.height {
@@ -2416,18 +2065,14 @@ impl View {
             }
             let here = place.dir == snapshot.dir;
             if here {
-                torrentius::rounded_rect(cr, BAR_INSET, y + 1.0, self.side - 2.0 * BAR_INSET, row_h - 2.0, BAR_R);
-                ink(cr, fg, 0.13);
-                let _ = cr.fill();
+                bar(Mark::Shown, y);
             }
             // The place a drag would be dropped into is ringed.
             if self.target.as_ref().is_some_and(|target| target.on == Part::Place(at)) {
-                torrentius::rounded_rect(cr, BAR_INSET, y + 1.0, self.side - 2.0 * BAR_INSET, row_h - 2.0, BAR_R);
-                ink(cr, accent, 0.22);
-                let _ = cr.fill_preserve();
-                ink(cr, accent, 1.0);
-                cr.set_line_width(1.5);
-                let _ = cr.stroke();
+                bar(Mark::Target, y);
+            }
+            if self.side_at == Some(at) {
+                bar(Mark::Ringed, y);
             }
             if let Some(icon) = self.icons.icon(&[place.icon, "folder"]) {
                 self.draw_icon(cr, &icon, x, y + row_h / 2.0, 1.0);
@@ -2443,8 +2088,7 @@ impl View {
             return;
         }
         let top = self.drives_top(snapshot);
-        ink(cr, fg, 0.5);
-        show(cr, layout, "Drives", x, top - row_h / 2.0, room, pango::EllipsizeMode::End, pango::Alignment::Left);
+        window::side_label(cr, layout, &self.theme, self.side, "Drives", top - row_h / 2.0);
         for (drive, at) in snapshot.drives.iter().zip(0..) {
             let (y, mid) = (top + at as f64 * row_h, top + (at as f64 + 0.5) * row_h);
             if y + row_h > self.height {
@@ -2452,17 +2096,13 @@ impl View {
             }
             let here = drive.mount.as_deref().is_some_and(|mount| drives::on_mount(&snapshot.dir, mount));
             if here {
-                torrentius::rounded_rect(cr, BAR_INSET, y + 1.0, self.side - 2.0 * BAR_INSET, row_h - 2.0, BAR_R);
-                ink(cr, fg, 0.13);
-                let _ = cr.fill();
+                bar(Mark::Shown, y);
             }
             if self.target.as_ref().is_some_and(|target| target.on == Part::Drive(at)) {
-                torrentius::rounded_rect(cr, BAR_INSET, y + 1.0, self.side - 2.0 * BAR_INSET, row_h - 2.0, BAR_R);
-                ink(cr, accent, 0.22);
-                let _ = cr.fill_preserve();
-                ink(cr, accent, 1.0);
-                cr.set_line_width(1.5);
-                let _ = cr.stroke();
+                bar(Mark::Target, y);
+            }
+            if self.side_at == Some(snapshot.places.len() + at) {
+                bar(Mark::Ringed, y);
             }
             let beside = if drive.mount.is_some() {
                 // A triangle over a bar, as the key that ejects is marked.
@@ -2493,23 +2133,10 @@ impl View {
     // The strip: The lights where they are GNOSIS's, back, forward and up,
     // the folder's path and the search.
     fn draw_strip(&self, cr: &cairo::Context, layout: &pango::Layout, snapshot: &Snapshot) {
-        let Theme { bg, fg, accent, .. } = self.theme;
+        let Theme { fg, accent, .. } = self.theme;
         let mid = STRIP_H / 2.0;
-        ink(cr, mix(bg, fg, 0.07), 1.0);
-        cr.rectangle(0.0, 0.0, self.width, STRIP_H);
-        let _ = cr.fill();
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.25);
-        cr.rectangle(0.0, STRIP_H - 1.0, self.width, 1.0);
-        let _ = cr.fill();
-        if !self.framed {
-            titlebar::draw_lights(cr, mid, self.focused);
-        }
-
-        let can = [snapshot.can_back, snapshot.can_forward, snapshot.dir.parent().is_some()];
-        for ((left, can), toward) in self.buttons().into_iter().zip(can).zip([Toward::Left, Toward::Right, Toward::Up]) {
-            ink(cr, fg, if can { 0.9 } else { 0.28 });
-            chevron(cr, left + BUTTON / 2.0, mid, 5.0, toward);
-        }
+        window::strip(cr, &self.theme, self.width, self.framed, self.focused);
+        window::draw_buttons(cr, &self.theme, self.framed, [snapshot.can_back, snapshot.can_forward, snapshot.dir.parent().is_some()]);
 
         let shown = [(Which::Address, snapshot.dir.to_string_lossy().into_owned(), ""), (Which::Search, snapshot.filter.clone(), "Search")];
         for ((left, w), (which, text, hint)) in self.fields().into_iter().zip(shown) {
@@ -2517,19 +2144,14 @@ impl View {
                 continue;
             }
             let typed = self.field.as_ref().filter(|field| field.which == which);
-            torrentius::rounded_rect(cr, left, mid - FIELD_H / 2.0, w, FIELD_H, FIELD_R);
-            ink(cr, bg, 1.0);
-            let _ = cr.fill_preserve();
-            cr.set_line_width(1.0);
-            if typed.is_some() { ink(cr, accent, 1.0) } else { ink(cr, fg, 0.14) }
-            let _ = cr.stroke();
+            window::field_box(cr, &self.theme, left, w, typed.is_some());
 
             let (x, room) = (left + CELL, w - 2.0 * CELL);
             let _ = cr.save();
             cr.rectangle(x, 0.0, room, STRIP_H);
             cr.clip();
             match typed {
-                Some(field) => self.draw_typed(cr, layout, field, x, room, mid),
+                Some(field) => field.draw(cr, layout, &self.theme, x, room, mid),
                 None if text.is_empty() => {
                     ink(cr, fg, 0.42);
                     show(cr, layout, hint, x, mid, room, pango::EllipsizeMode::End, pango::Alignment::Left);
@@ -2547,12 +2169,7 @@ impl View {
                             ink(cr, accent, 0.4);
                             let _ = cr.fill();
                         }
-                        ink(cr, fg, if n == last { 0.95 } else { 0.62 });
-                        show(cr, layout, &crumb.name, crumb.x + CRUMB_PAD, mid, crumb.w - 2.0 * CRUMB_PAD, pango::EllipsizeMode::Middle, pango::Alignment::Left);
-                        if n < last {
-                            ink(cr, fg, 0.34);
-                            chevron(cr, crumb.x + crumb.w + CRUMB_GAP / 2.0, mid, 3.0, Toward::Right);
-                        }
+                        window::draw_crumb(cr, layout, &self.theme, &crumb.name, crumb.x, crumb.w, n == last);
                     }
                 }
                 None => {
@@ -2563,96 +2180,6 @@ impl View {
             let _ = cr.restore();
         }
     }
-}
-
-impl View {
-    // The text of a field typed in, from `x` in `room`: Drawn whole and
-    // moved left as far as keeps the caret in the field, what is selected
-    // of it on the accent, and the caret.
-    fn draw_typed(&self, cr: &cairo::Context, layout: &pango::Layout, field: &Field, x: f64, room: f64, mid: f64) {
-        let Theme { fg, accent, .. } = self.theme;
-        layout.set_width(-1);
-        layout.set_text(&field.text);
-        let across = |byte: usize| layout.index_to_pos(byte as i32).x() as f64 / pango::SCALE as f64;
-        let caret = across(field.caret);
-        let text_h = layout.pixel_size().1 as f64;
-        let from = x - (caret - room + 1.0).max(0.0);
-        let selected = field.selected();
-        if !selected.is_empty() {
-            let (start, end) = (across(selected.start), across(selected.end));
-            ink(cr, accent, 0.45);
-            cr.rectangle((from + start).round(), mid - text_h / 2.0, (end - start).round(), text_h);
-            let _ = cr.fill();
-        }
-        ink(cr, fg, 1.0);
-        cr.move_to(from, (mid - text_h / 2.0).round());
-        pangocairo::functions::show_layout(cr, layout);
-        cr.rectangle((from + caret).round(), mid - text_h / 2.0, 1.0, text_h);
-        let _ = cr.fill();
-    }
-}
-
-// A layout for text in the view's font, as the bar and the menus set theirs.
-fn text_layout(cr: &cairo::Context, font: &str) -> Result<pango::Layout, String> {
-    let options = torrentius::make_font_options()?;
-    cr.set_font_options(&options);
-    let layout = pangocairo::functions::create_layout(cr);
-    layout.set_font_description(Some(&pango::FontDescription::from_string(font)));
-    pangocairo::functions::context_set_font_options(&layout.context(), Some(&options));
-    Ok(layout)
-}
-
-fn ink(cr: &cairo::Context, colour: Rgb, alpha: f64) {
-    cr.set_source_rgba(colour.0, colour.1, colour.2, alpha);
-}
-
-// A colour `part` of the way from one to another.
-fn mix(from: Rgb, to: Rgb, part: f64) -> Rgb {
-    let at = |from: f64, to: f64| from + (to - from) * part;
-    (at(from.0, to.0), at(from.1, to.1), at(from.2, to.2))
-}
-
-// A line of text from `x`, its middle on the line `mid`, in no more room
-// than `room`: Cut where it is longer, and set to a side of that room.
-#[allow(clippy::too_many_arguments)]
-fn show(cr: &cairo::Context, layout: &pango::Layout, text: &str, x: f64, mid: f64, room: f64, cut: pango::EllipsizeMode, align: pango::Alignment) {
-    if room < 1.0 || text.is_empty() {
-        layout.set_text("");
-        return;
-    }
-    layout.set_width((room * pango::SCALE as f64) as i32);
-    layout.set_ellipsize(cut);
-    layout.set_alignment(align);
-    layout.set_text(text);
-    let (_, text_h) = layout.pixel_size();
-    cr.move_to(x, (mid - text_h as f64 / 2.0).round());
-    pangocairo::functions::show_layout(cr, layout);
-}
-
-enum Toward {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-// An arrowhead of two strokes about a point, `reach` to each side.
-fn chevron(cr: &cairo::Context, x: f64, y: f64, reach: f64, toward: Toward) {
-    let half = reach / 2.0;
-    let points = match toward {
-        Toward::Left => [(half, -reach), (-half, 0.0), (half, reach)],
-        Toward::Right => [(-half, -reach), (half, 0.0), (-half, reach)],
-        Toward::Up => [(-reach, half), (0.0, -half), (reach, half)],
-        Toward::Down => [(-reach, -half), (0.0, half), (reach, -half)],
-    };
-    cr.new_path();
-    for (dx, dy) in points {
-        cr.line_to(x + dx, y + dy);
-    }
-    cr.set_line_width(1.8);
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-    let _ = cr.stroke();
 }
 
 // What a row is, for the Type column.
@@ -2669,7 +2196,8 @@ fn kind_of(row: &Row) -> String {
 }
 
 /// A count of bytes as it is shown: In the unit that leaves it under 1024,
-/// with a decimal under 10.
+/// with a decimal under 10. A value is the one its figures come to: The last
+/// byte before a megabyte is 1.0 MB, and no 1024 KB.
 pub fn bytes(count: u64) -> String {
     const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if count < 1024 {
@@ -2677,11 +2205,11 @@ pub fn bytes(count: u64) -> String {
     }
     let mut value = count as f64 / 1024.0;
     let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
+    while value.round() >= 1024.0 && unit + 1 < UNITS.len() {
         value /= 1024.0;
         unit += 1;
     }
-    if value < 10.0 { format!("{value:.1} {}", UNITS[unit]) } else { format!("{value:.0} {}", UNITS[unit]) }
+    if value < 9.95 { format!("{value:.1} {}", UNITS[unit]) } else { format!("{value:.0} {}", UNITS[unit]) }
 }
 
 // The folder a path typed into the address names: From the home for one

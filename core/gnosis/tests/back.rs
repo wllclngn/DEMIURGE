@@ -4,6 +4,7 @@
 // read for their sizes and dates only where the window shows them.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use gnosis::back::{Back, Reading, Request, Select, Setup};
@@ -242,6 +243,23 @@ fn folders_are_gone_into_and_come_back_from() {
     assert!(at(&root).can_forward);
     back.ask(Request::Open(root.join("Alpha")));
     assert!(!at(&root.join("Alpha")).can_forward);
+}
+
+// A way up in the path a folder is named by is gone: The folder is shown as
+// itself, and Up leads out of it.
+#[test]
+fn a_folder_named_by_a_way_up_is_shown_as_itself() {
+    let tmp = folder();
+    let root = tmp.path();
+    let back = start(&root.join("beta/.."));
+    assert_eq!(read(&back).dir, root);
+    back.ask(Request::Open(root.join("beta/../../..").join(root.strip_prefix("/").unwrap()).join("Alpha/.")));
+    until(&back, "inside", |snapshot| snapshot.dir == root.join("Alpha") && snapshot.reading == Reading::Done);
+    back.ask(Request::Open(root.join("Alpha/..")));
+    back.ask(Request::Open(root.join("Alpha")));
+    back.ask(Request::Up);
+    let above = until(&back, "above", |snapshot| snapshot.dir == root && snapshot.cursor.is_some() && snapshot.reading == Reading::Done);
+    assert_eq!(selected(&above), ["Alpha"]);
 }
 
 #[test]
@@ -668,6 +686,38 @@ fn a_folder_that_cannot_be_read_says_why() {
     assert!(snapshot.is_empty());
 }
 
+// What is no folder is shown in the one it is in, the cursor on it and its
+// row selected: A file GNOSIS was opened on, one whose path was typed, and
+// one a path goes through as if it were a folder.
+#[test]
+fn a_file_is_shown_in_its_folder_with_the_cursor_on_it() {
+    let tmp = folder();
+    let back = start(&tmp.path().join("file2.txt"));
+    let on = |name: &'static str| {
+        let there = until(&back, "the file's folder shown", |snapshot| snapshot.dir == tmp.path() && snapshot.reading == Reading::Done && selected(snapshot) == [name]);
+        assert_eq!((names(&there), there.cursor.map(|row| there.row(row).name.to_string())), (SHOWN.map(String::from).to_vec(), Some(name.to_string())));
+        there
+    };
+    // Opened there, there is no folder to go back to.
+    assert_eq!((on("file2.txt").can_back, on("file2.txt").can_forward), (false, false));
+
+    back.ask(Request::Open(tmp.path().join("beta")));
+    until(&back, "beta shown", |snapshot| snapshot.dir.ends_with("beta") && snapshot.reading == Reading::Done);
+    back.ask(Request::Open(tmp.path().join("notes.md")));
+    on("notes.md");
+    back.ask(Request::Back);
+    until(&back, "beta come back to", |snapshot| snapshot.dir.ends_with("beta") && snapshot.reading == Reading::Done);
+    back.ask(Request::Open(tmp.path().join("file10.txt/no/further")));
+    on("file10.txt");
+
+    // A file whose name is not shown is in the folder shown, unselected.
+    back.ask(Request::Open(tmp.path().join("beta")));
+    until(&back, "beta again", |snapshot| snapshot.dir.ends_with("beta") && snapshot.reading == Reading::Done);
+    back.ask(Request::Open(tmp.path().join(".hidden")));
+    let there = until(&back, "its folder shown", |snapshot| snapshot.dir == tmp.path() && snapshot.reading == Reading::Done);
+    assert_eq!((names(&there), there.selected, there.cursor), (SHOWN.map(String::from).to_vec(), 0, None));
+}
+
 #[test]
 fn a_folder_removed_while_it_is_shown_gives_way_to_the_one_it_was_in() {
     let tmp = folder();
@@ -696,11 +746,46 @@ fn a_large_folder_is_shown_whole() {
     assert_eq!(snapshot.len(), 111, "39, 390 to 399 and 3900 to 3999");
 }
 
+// A back let go ends, and every thread it started. The test runs itself
+// again as a child, whose threads are the one back's.
 #[test]
 fn a_back_let_go_ends_while_a_read_is_out() {
+    const CHILD: &str = "GNOSIS_BACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_back_let_go_ends_while_a_read_is_out", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let threads = || -> Vec<String> {
+        let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+        let names = tasks.filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok());
+        names.filter(|name| name.starts_with("gnosis-")).collect()
+    };
     let back = start(Path::new("/usr/lib"));
     back.ask(Request::Open(PathBuf::from("/usr/share")));
+    assert_ne!(threads(), [""; 0], "a back runs on no thread of its own");
     drop(back);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !threads().is_empty() {
+        assert!(Instant::now() < deadline, "threads of a back let go: {:?}", threads());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// What the opener linked `name` to in the folder it was told of, waited for.
+fn given(opened: &Path, name: &str) -> PathBuf {
+    let link = opened.join(name);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !link.is_symlink() {
+        assert!(Instant::now() < deadline, "the opener was never given {name}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::read_link(link).unwrap()
 }
 
 #[test]
@@ -726,13 +811,7 @@ fn a_row_opened_is_a_folder_shown_or_a_file_given_to_the_opener() {
     let row = names(&shown).iter().position(|name| name == "notes.md").unwrap();
     back.ask(Request::Activate { row: 0, rows: shown.rows + 1 });
     back.ask(Request::Activate { row, rows: shown.rows });
-    let link = opened.path().join("notes.md");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !link.is_symlink() {
-        assert!(Instant::now() < deadline, "the opener was never given notes.md");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(std::fs::read_link(&link).unwrap(), tmp.path().join("notes.md"));
+    assert_eq!(given(opened.path(), "notes.md"), tmp.path().join("notes.md"));
     assert_eq!(back.snapshot().dir, tmp.path());
 }
 
@@ -759,12 +838,7 @@ fn a_file_is_opened_by_the_opener_named_last() {
     let row = names(&shown).iter().position(|name| name == "notes.md").unwrap();
     back.ask(Request::Opener(format!("ln -s -t {}", opened.path().display())));
     back.ask(Request::Activate { row, rows: shown.rows });
-    let link = opened.path().join("notes.md");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !link.is_symlink() {
-        assert!(Instant::now() < deadline, "the opener named was never given notes.md: {:?}", back.snapshot().said);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(given(opened.path(), "notes.md"), tmp.path().join("notes.md"));
     assert_eq!(back.snapshot().said, None);
 }
 

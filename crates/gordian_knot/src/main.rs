@@ -76,7 +76,7 @@ fn print_help() {
          --vt            VT lock: The panels on a fresh console's framebuffer\n\
                          (a text prompt without one), switching locked\n\
          --login         greetd greeter, in cage or on the TTY (drives PAM via $GREETD_SOCK)\n\
-         --check-config  Parse ~/.config/demiurge/config.toml and exit\n\
+         --check-config  Parse ~/.config/demiurge/settings.toml and exit\n\
          --no-sandbox    Skip the renderers' seccomp + landlock (debug only)"
     );
 }

@@ -1,62 +1,58 @@
-// Integration-test harness for demiurge. Each Demiurge:
+// A compositor for one test, in surroundings of its own: Its runtime
+// directory is new and is its HOME too, so its config is the test's or none,
+// its socket is always wayland-1, and nothing it leaves outlives the test. It
+// is demiurge-window, nested in the guest's Xvfb, or the one DEMIURGE_TEST_BIN
+// names: The desktop's stage runs the same tests against demiurge on the
+// guest's own screen. A test that fails shows its compositor's log.
 //
-//   - allocates a private XDG_RUNTIME_DIR (tempdir mode 0700) so
-//     concurrent tests don't fight over the wayland-N namespace
-//   - overrides $HOME to that same tempdir so demiurge's
-//     config::Paths::init() resolves to a non-existent config and
-//     falls back to Config::default(). Tests can therefore assert
-//     against documented default behavior without depending on the
-//     dev machine's ~/.config/demiurge/config.toml.
-//   - spawns demiurge as a child, inheriting the host's DISPLAY
-//     so winit can nest its host window in whatever X server runs
-//     the test (Xorg in dev, Xvfb in CI). DEMIURGE_TEST_BIN names
-//     another compositor binary instead: The QEMU guest runs the same
-//     suite against demiurge on the real screen.
-//   - runs the built compositor from a directory of its own beside a
-//     stand-in `gordian_knot`, so the lock a test's compositor starts
-//     is never a real one: One that exits at once, unless the test's
-//     config names probe as [session]'s locker
-//   - leaves the session lock the locker's alone, as in a session,
-//     unless the test's own connection is to be the locker
-//   - polls for the wayland-1 socket file to appear (auto-pick is
-//     deterministic when XDG_RUNTIME_DIR is empty)
-//   - connects a wayland-client `Connection` directly via UnixStream,
-//     bypassing env vars so parallel tests don't race
-//   - tears down the child on Drop (SIGKILL via Child::kill); even on
-//     test panic the cleanup runs
-//
-// Compositors don't expose internal state to clients, so tests observe
-// behavior from the client side: globals advertised, xdg_surface configure cycle,
-// keyboard focus, surface roles, frame callbacks. That's the right
-// scope for an integration harness anyway -- it's testing the
-// protocol contract demiurge exposes, not its internal
-// bookkeeping.
+// A test sees what a client can (client.rs, x11.rs) and the log, since a
+// compositor shows a client nothing of its inside.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
+
+pub mod client;
+pub mod x11;
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use wayland_client::Connection;
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a test waits for what has to come.
+pub const WAIT: Duration = Duration::from_secs(10);
+
+/// Whether `done` says so before `within` is over.
+pub fn wait(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What `read` reads once it reads `want`, or as the wait for it ends.
+pub fn settled<T: PartialEq>(want: &T, read: impl Fn() -> T) -> T {
+    wait(WAIT, || read() == *want);
+    read()
+}
 
 // The built compositor under a directory of its own in `dir`, with a
 // `gordian_knot` beside it that exits at once. The compositor starts its
-// lock by that name and looks beside itself first, then down PATH, where a
-// DEMIURGE session keeps the installed lock: A test's compositor is killed
-// at the test's end, and a real lock it started was left behind on the
-// host, where GORDIAN KNOT is never to run. DEMIURGE_TEST_BIN's
-// compositor, the QEMU guest's, keeps its own lock.
-fn beside_a_stand_in_lock(dir: &std::path::Path) -> PathBuf {
+// lock by that name, looked for beside itself first: Here it finds one that
+// locks nothing. DEMIURGE_TEST_BIN's compositor has its real lock beside it.
+fn beside_a_stand_in_lock(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir(&bin).expect("create the compositor's directory");
-    let built = std::path::Path::new(env!("CARGO_BIN_EXE_demiurge-window"));
+    let built = Path::new(env!("CARGO_BIN_EXE_demiurge-window"));
     let own = bin.join("demiurge-window");
     // A link where the target directory shares the filesystem, else a copy
     // cp makes: One this process wrote would be open for writing in it, and
@@ -70,20 +66,19 @@ fn beside_a_stand_in_lock(dir: &std::path::Path) -> PathBuf {
     own
 }
 
-// An example of the compositor's crate as cargo built it, found from the
-// test's own path: `examples/` beside the directory the tests are built in.
-pub fn built_example(name: &str) -> PathBuf {
+/// The suite's probe: As cargo built it beside the test, or the one the
+/// desktop's stage put on PATH.
+pub fn probe() -> PathBuf {
     let exe = std::env::current_exe().expect("the test's own path");
-    exe.ancestors()
-        .map(|dir| dir.join("examples").join(name))
-        .find(|example| example.is_file())
-        .unwrap_or_else(|| panic!("no built example {name} above {}", exe.display()))
+    exe.ancestors().map(|dir| dir.join("examples/probe")).find(|probe| probe.is_file()).unwrap_or_else(|| "probe".into())
 }
 
 // What a test's compositor is started with.
 #[derive(Default)]
 struct Setup<'a> {
     config: Option<&'a str>,
+    // The config written under v0.10.0's name, config.toml.
+    old_name: bool,
     xwayland: bool,
     alone: bool,
     any_locker: bool,
@@ -91,14 +86,13 @@ struct Setup<'a> {
 
 // Tests run beside each other, each holding this shared; a test that
 // measures time holds it alone, so no other test's compositor starts or
-// draws while it does. Beside the 24 others, a timed update's first frame
-// came 71 to 95 ms after its time, every CPU busy as they started.
+// draws while it does. Beside the others, a timed update's first frame came
+// 71 to 95 ms after its time, every CPU busy as they started.
 static TURN: RwLock<()> = RwLock::new(());
 
 pub struct Demiurge {
-    child: Option<Child>,
-    // Held alive for the test's lifetime. tempdir auto-removes on drop.
-    _runtime_dir: tempfile::TempDir,
+    child: Child,
+    runtime_dir: tempfile::TempDir,
     pub socket_path: PathBuf,
     pub socket_name: String,
     // The test's turn, let go last, once its compositor is gone.
@@ -107,202 +101,152 @@ pub struct Demiurge {
 }
 
 impl Demiurge {
-    /// Spawn demiurge in a fresh test environment, with no user
-    /// config. demiurge's config::load returns Config::default()
-    /// when no config.toml is present at $HOME/.config/demiurge/.
+    /// The compositor with no config, on its defaults.
     pub fn new() -> Self {
         Self::spawn(Setup::default())
     }
 
-    /// Same as [`new`], for a test that measures time: It runs alone.
+    /// With `config` as the user's settings.toml.
+    pub fn with_config(config: &str) -> Self {
+        Self::spawn(Setup { config: Some(config), ..Default::default() })
+    }
+
+    /// The config under the name v0.10.0 gave it, config.toml.
+    pub fn with_v0_10_0s_config(config: &str) -> Self {
+        Self::spawn(Setup { config: Some(config), old_name: true, ..Default::default() })
+    }
+
+    /// With XWayland, as a session has it.
+    pub fn with_xwayland(config: &str) -> Self {
+        Self::spawn(Setup { config: Some(config), xwayland: true, ..Default::default() })
+    }
+
+    /// For a test that measures time: It runs alone.
     pub fn alone() -> Self {
         Self::spawn(Setup { alone: true, ..Default::default() })
     }
 
-    /// Same as [`alone`], with a config: For a test that measures idle
-    /// time. Beside the others, each window of theirs that came or went
-    /// under the X pointer was a pointer entering this one's, which is
-    /// input, and its idle clock started over.
-    pub fn alone_with(config_toml: &str) -> Self {
-        Self::spawn(Setup { config: Some(config_toml), alone: true, ..Default::default() })
+    /// Same, for one that measures idle time too. Beside the others, each
+    /// window of theirs that came or went under the X pointer was a pointer
+    /// entering this one's, which is input, and its idle clock started over.
+    pub fn alone_with(config: &str) -> Self {
+        Self::spawn(Setup { config: Some(config), alone: true, ..Default::default() })
     }
 
-    /// Same as [`new`], the session lock offered to every client: For a
-    /// test whose own connection is the locker. A session offers it to the
-    /// locker the compositor starts, and to no other client.
+    /// The session lock offered to every client, for a test whose own
+    /// connection is the locker: A session offers it to the locker it
+    /// starts, and to no other client.
     pub fn any_locker() -> Self {
         Self::spawn(Setup { any_locker: true, ..Default::default() })
     }
 
-    /// Same as [`any_locker`], with a config.
-    pub fn any_locker_with(config_toml: &str) -> Self {
-        Self::spawn(Setup { config: Some(config_toml), any_locker: true, ..Default::default() })
-    }
-
-
-    /// Same as [`new`] but writes the given TOML to
-    /// $HOME/.config/demiurge/config.toml inside the harness's tempdir
-    /// before spawning. Lets a test pin a specific layout, tag set,
-    /// or master_ratio.
-    pub fn with_config(config_toml: &str) -> Self {
-        Self::spawn(Setup { config: Some(config_toml), ..Default::default() })
-    }
-
-    /// Same as [`with_config`], with XWayland spawned as in a session.
-    pub fn with_xwayland(config_toml: &str) -> Self {
-        Self::spawn(Setup { config: Some(config_toml), xwayland: true, ..Default::default() })
-    }
-
-    /// The compositor's process id.
-    pub fn pid(&self) -> u32 {
-        self.child.as_ref().expect("compositor running").id()
+    /// Same, for a test that measures idle time, so alone.
+    pub fn any_locker_with(config: &str) -> Self {
+        Self::spawn(Setup { config: Some(config), any_locker: true, alone: true, ..Default::default() })
     }
 
     fn spawn(setup: Setup) -> Self {
-        let Setup { config: config_toml, xwayland, alone, any_locker } = setup;
         // A test that panicked while holding its turn poisons the lock;
         // the turn itself is still good.
-        let (_shared, _alone) = if alone {
+        let (_shared, _alone) = if setup.alone {
             (None, Some(TURN.write().unwrap_or_else(PoisonError::into_inner)))
         } else {
             (Some(TURN.read().unwrap_or_else(PoisonError::into_inner)), None)
         };
-        let runtime_dir = tempfile::tempdir().expect("create XDG_RUNTIME_DIR tempdir");
-        std::fs::set_permissions(
-            runtime_dir.path(),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .expect("chmod 0700 XDG_RUNTIME_DIR");
-
-        if let Some(toml) = config_toml {
-            let config_dir = runtime_dir.path().join(".config").join("demiurge");
-            std::fs::create_dir_all(&config_dir)
-                .expect("create $HOME/.config/demiurge in tempdir");
-            std::fs::write(config_dir.join("config.toml"), toml)
-                .expect("write config.toml in tempdir");
+        let runtime_dir = tempfile::tempdir().expect("create the runtime directory");
+        std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod 0700 the runtime directory");
+        let config_dir = runtime_dir.path().join(".config/demiurge");
+        std::fs::create_dir_all(&config_dir).expect("create the config's directory");
+        if let Some(config) = setup.config {
+            std::fs::write(config_dir.join(if setup.old_name { "config.toml" } else { "settings.toml" }), config).expect("write the config");
         }
 
         let log = std::fs::File::create(runtime_dir.path().join("demiurge.log")).expect("create the compositor's log");
-        let bin = match std::env::var_os("DEMIURGE_TEST_BIN") {
-            Some(bin) => PathBuf::from(bin),
-            None => beside_a_stand_in_lock(runtime_dir.path()),
-        };
+        let bin = std::env::var_os("DEMIURGE_TEST_BIN").map_or_else(|| beside_a_stand_in_lock(runtime_dir.path()), PathBuf::from);
         let mut command = Command::new(bin);
-        if any_locker {
-            command.env("DEMIURGE_ANY_LOCKER", "1");
-        } else {
-            command.env_remove("DEMIURGE_ANY_LOCKER");
+        // The compositor's own window is Xvfb's, under DISPLAY, and what it
+        // reads is said by the setup alone, whatever the suite runs under.
+        for unset in ["WAYLAND_DISPLAY", "DEMIURGE_ANY_LOCKER", "DEMIURGE_NO_XWAYLAND", "DEMIURGE_AUTOSPAWN"] {
+            command.env_remove(unset);
         }
-        // The compositor's window nests in X11's DISPLAY, the guest's Xvfb.
-        // Its clients get its own socket, which it names for them.
-        command.env_remove("WAYLAND_DISPLAY");
-        // Don't spawn Xwayland in tests that don't ask for it -- avoids
-        // depending on /usr/bin/Xwayland being installed. The compositor
-        // honors this env var; one that asks for it gets it even where the
-        // suite itself runs with the variable set, as in the QEMU guest.
-        if xwayland {
-            command.env_remove("DEMIURGE_NO_XWAYLAND");
-        } else {
+        if setup.any_locker {
+            command.env("DEMIURGE_ANY_LOCKER", "1");
+        }
+        if !setup.xwayland {
             command.env("DEMIURGE_NO_XWAYLAND", "1");
         }
-        let child = command
-            .env("XDG_RUNTIME_DIR", runtime_dir.path())
-            // Point HOME at the tempdir so config::Paths::init resolves
-            // to {tempdir}/.config/demiurge/config.toml -- which doesn't
-            // exist, so config::load returns Config::default(). Tests
-            // assert against documented defaults.
-            .env("HOME", runtime_dir.path())
-            // Nor does a system config, wherever the host keeps one.
-            .env("XDG_CONFIG_DIRS", runtime_dir.path())
-            // Suppress the autospawn-a-client convenience that main.rs
-            // exposes for manual sanity runs.
-            .env_remove("DEMIURGE_AUTOSPAWN")
-            .stdout(Stdio::null())
-            // The log goes with the tempdir; a test reads it with log().
-            .stderr(log)
-            .spawn()
-            .expect(
-                "spawn demiurge-window -- ensure `cargo test` populates \
-                 CARGO_BIN_EXE_demiurge-window",
-            );
+        // No system config either, wherever the guest keeps one.
+        for own in ["XDG_RUNTIME_DIR", "HOME", "XDG_CONFIG_DIRS"] {
+            command.env(own, runtime_dir.path());
+        }
+        let child = command.stdout(Stdio::null()).stderr(log).spawn().expect("start the compositor");
 
-        // ListeningSocketSource::new_auto picks the first available
-        // wayland-N name; with a fresh empty XDG_RUNTIME_DIR that's
-        // wayland-1 deterministically. Poll the file into existence.
         let socket_name = "wayland-1".to_string();
         let socket_path = runtime_dir.path().join(&socket_name);
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
-        while !socket_path.exists() {
-            if Instant::now() >= deadline {
-                panic!(
-                    "demiurge socket {} did not appear within {:?}",
-                    socket_path.display(),
-                    STARTUP_TIMEOUT,
-                );
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-
-        Self {
-            child: Some(child),
-            _runtime_dir: runtime_dir,
-            socket_path,
-            socket_name,
-            _shared,
-            _alone,
-        }
+        let demiurge = Self { child, runtime_dir, socket_path, socket_name, _shared, _alone };
+        assert!(wait(WAIT, || demiurge.socket_path.exists()), "the compositor never opened its socket");
+        demiurge
     }
 
-    /// Connect a wayland-client Connection to the running demiurge
-    /// via UnixStream. Bypasses env vars so concurrent tests don't
-    /// race on $WAYLAND_DISPLAY / $XDG_RUNTIME_DIR.
+    /// A client's connection, made by the socket's path: The environment is
+    /// the whole process's, and tests run beside each other.
     pub fn connect(&self) -> Connection {
-        let stream = UnixStream::connect(&self.socket_path)
-            .expect("UnixStream connect to demiurge socket");
-        Connection::from_socket(stream).expect("wayland-client Connection::from_socket")
+        let stream = UnixStream::connect(&self.socket_path).expect("connect to the compositor's socket");
+        Connection::from_socket(stream).expect("a client's connection")
+    }
+
+    /// The compositor's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The runtime directory the compositor and its clients share.
+    pub fn runtime_dir(&self) -> &Path {
+        self.runtime_dir.path()
+    }
+
+    /// `config` saved as the user's settings.toml, written in place.
+    pub fn save(&self, config: &str) {
+        std::fs::write(self.runtime_dir().join(".config/demiurge/settings.toml"), config).expect("save the config");
     }
 
     /// What the compositor has logged so far.
     pub fn log(&self) -> String {
-        std::fs::read_to_string(self._runtime_dir.path().join("demiurge.log")).unwrap_or_default()
+        std::fs::read_to_string(self.runtime_dir().join("demiurge.log")).unwrap_or_default()
     }
 
-    /// Wait for the compositor to log a line containing `needle`; the
-    /// line, or None once `timeout` passes.
-    pub fn wait_for_log(&self, needle: &str, timeout: Duration) -> Option<String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(line) = self.log().lines().find(|l| l.contains(needle)) {
-                return Some(line.to_string());
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
+    /// The first line of the log with `text` in it, once there is one.
+    pub fn logged(&self, text: &str) -> String {
+        let line = || self.log().lines().find(|line| line.contains(text)).map(str::to_string);
+        wait(WAIT, || line().is_some());
+        line().unwrap_or_else(|| panic!("the compositor never logged {text:?}"))
     }
 
-    /// The display of the XWayland the compositor spawned, once it is
+    /// The display of the XWayland the compositor started, once that is
     /// ready, from Xwayland's own command line.
     pub fn xwayland_display(&self) -> String {
-        self.wait_for_log("XWayland ready", Duration::from_secs(10))
-            .unwrap_or_else(|| panic!("XWayland never came up:\n{}", self.log()));
-        let xwayland = children(self.pid())
-            .into_iter()
-            .find(|(_, comm, _)| comm == "Xwayland")
-            .expect("the compositor spawned no Xwayland");
-        let cmdline = std::fs::read(format!("/proc/{}/cmdline", xwayland.0)).expect("Xwayland's cmdline");
-        cmdline
-            .split(|&b| b == 0)
-            .map(String::from_utf8_lossy)
-            .find(|arg| arg.starts_with(':'))
-            .expect("Xwayland's display argument")
-            .to_string()
+        self.logged("XWayland ready");
+        let (pid, ..) = children(self.pid()).into_iter().find(|(_, comm, _)| comm == "Xwayland").expect("the compositor started no Xwayland");
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).expect("Xwayland's command line");
+        line.split(|&b| b == 0).map(String::from_utf8_lossy).find(|arg| arg.starts_with(':')).expect("Xwayland's display").into_owned()
     }
 
-    /// The runtime directory the compositor and its clients share.
-    pub fn runtime_dir(&self) -> &std::path::Path {
-        self._runtime_dir.path()
+    /// The compositor told to quit, as greetd or systemd ends a session, and
+    /// how it exits.
+    pub fn quit(&mut self) -> ExitStatus {
+        unsafe { libc::kill(self.pid() as i32, libc::SIGTERM) };
+        assert!(wait(WAIT, || self.child.try_wait().expect("wait for the compositor").is_some()), "SIGTERM did not end the compositor");
+        self.child.wait().expect("wait for the compositor")
+    }
+}
+
+impl Drop for Demiurge {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("the compositor's log:\n{}", self.log());
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -327,22 +271,4 @@ pub fn children(pid: u32) -> Vec<(u32, String, char)> {
         }
     }
     out
-}
-
-impl Drop for Demiurge {
-    fn drop(&mut self) {
-        // A failed test shows what the compositor said before its tempdir,
-        // and the log in it, goes.
-        if std::thread::panicking() {
-            eprintln!("demiurge's log:\n{}", self.log());
-        }
-        if let Some(mut child) = self.child.take() {
-            // SIGKILL via Child::kill -- a test harness doesn't need a
-            // graceful shutdown handshake, and avoiding libc keeps the
-            // dev-deps surface small. The tempdir auto-removes on drop
-            // even if the compositor didn't flush.
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
 }

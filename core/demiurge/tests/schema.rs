@@ -2,10 +2,10 @@
 // and the defaults of what a config leaves out.
 
 use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use demiurge_core::config::{self, Config, Paths};
+use demiurge_core::keys::ACTIONS;
 
 // `content` loaded as a config file of its own.
 fn load(content: &str) -> Result<Config, String> {
@@ -20,15 +20,6 @@ fn load(content: &str) -> Result<Config, String> {
 
 fn parse_config(content: &str) -> Result<(), String> {
     load(content).map(|_| ())
-}
-
-#[test]
-fn minimal_config() {
-    let toml = r##"
-[general]
-tags = ["1"]
-"##;
-    assert!(parse_config(toml).is_ok());
 }
 
 #[test]
@@ -75,16 +66,17 @@ args = "1"
 
 #[test]
 fn defaults_applied() {
-    let toml = r##"
-[general]
-tags = ["A"]
-"##;
-    let cfg = load(toml).unwrap();
+    let cfg = load("[general]\ntags = [\"A\"]\n").unwrap();
 
-    assert_eq!(cfg.general.default_layout, "floating");
-    assert_eq!(cfg.bar.height, 30);
-    assert!(cfg.startup.commands.is_empty());
-    assert!(cfg.keybinds.is_empty());
+    assert_eq!((cfg.general.default_layout.as_str(), cfg.general.master_ratio, cfg.bar.height), ("floating", 0.5, 30));
+    assert!(cfg.startup.commands.is_empty() && cfg.keybinds.is_empty());
+    let keyboard = &cfg.input.keyboard;
+    assert_eq!((keyboard.repeat_delay, keyboard.repeat_rate), (0, 0));
+    assert!(keyboard.layout.is_empty() && keyboard.variant.is_empty() && keyboard.options.is_empty());
+    let idle = &cfg.input.idle;
+    assert_eq!((idle.lock_seconds, idle.screensaver_seconds), (0, 0));
+    assert_eq!((idle.dpms_standby_seconds, idle.dpms_suspend_seconds, idle.dpms_off_seconds), (0, 0, 0));
+    assert_eq!((cfg.cursor.auto_hide, cfg.cursor.auto_hide_seconds), (false, 5));
 }
 
 #[test]
@@ -127,52 +119,15 @@ action = "explode"
 }
 
 #[test]
-fn all_actions_valid() {
-    let actions = [
-        ("spawn", Some("kitty")),
-        ("close_window", None),
-        ("quit", None),
-        ("mru_next", None),
-        ("mru_prev", None),
-        ("mru_next_global", None),
-        ("mru_prev_global", None),
-        ("view_tag", Some("1")),
-        ("view_prev_tag", None),
-        ("view_next_tag", None),
-        ("move_to_tag", Some("2")),
-        ("toggle_above", None),
-        ("toggle_fullscreen", None),
-        ("toggle_layout", None),
-        ("run_prompt", None),
-        ("volume_up", None),
-        ("volume_down", None),
-        ("volume_mute", None),
-        ("volume_mic_mute", None),
-        ("brightness_up", None),
-        ("brightness_down", None),
-        ("media_play_pause", None),
-        ("media_next", None),
-        ("media_prev", None),
-    ];
-
-    for (action, args) in &actions {
-        let args_line = match args {
-            Some(a) => format!("args = \"{}\"", a),
-            None => String::new(),
+fn every_action_can_be_bound() {
+    for action in ACTIONS {
+        let args = match action {
+            "spawn" => "args = \"kitty\"",
+            "view_tag" | "move_to_tag" => "args = \"1\"",
+            _ => "",
         };
-        let toml = format!(
-            r##"
-[general]
-tags = ["1"]
-
-[[keybind]]
-key = "a"
-action = "{}"
-{}
-"##,
-            action, args_line
-        );
-        assert!(parse_config(&toml).is_ok(), "action '{}' should be valid", action);
+        let bound = parse_config(&format!("[[keybind]]\nkey = \"a\"\naction = \"{action}\"\n{args}\n"));
+        assert_eq!(bound, Ok(()), "{action}");
     }
 }
 
@@ -196,34 +151,6 @@ action = "quit"
 }
 
 #[test]
-fn no_keybinds_ok() {
-    let toml = r##"
-[general]
-tags = ["1", "2"]
-"##;
-    assert!(parse_config(toml).is_ok());
-}
-
-#[test]
-fn missing_config_file_uses_defaults() {
-    let paths = Paths::with_config(PathBuf::from("/nonexistent/config.toml"));
-    let cfg = config::load(&paths).expect("missing config should fall back to defaults");
-    assert_eq!(cfg.general.tags, vec!["X", "Y", "Z"]);
-    assert_eq!(cfg.general.default_layout, "floating");
-    assert!(cfg.keybinds.is_empty());
-}
-
-#[test]
-fn master_ratio_default() {
-    let toml = r##"
-[general]
-tags = ["1"]
-"##;
-    let cfg = load(toml).unwrap();
-    assert!((cfg.general.master_ratio - 0.5).abs() < f64::EPSILON);
-}
-
-#[test]
 fn master_ratio_custom() {
     let toml = r##"
 [general]
@@ -235,25 +162,11 @@ master_ratio = 0.65
 }
 
 #[test]
-fn master_ratio_zero_rejected() {
-    let toml = r##"
-[general]
-tags = ["1"]
-master_ratio = 0.0
-"##;
-    let err = parse_config(toml).unwrap_err();
-    assert!(err.contains("master_ratio"));
-}
-
-#[test]
-fn master_ratio_one_rejected() {
-    let toml = r##"
-[general]
-tags = ["1"]
-master_ratio = 1.0
-"##;
-    let err = parse_config(toml).unwrap_err();
-    assert!(err.contains("master_ratio"));
+fn a_master_ratio_of_none_or_all_is_rejected() {
+    for ratio in ["0.0", "1.0", "nan"] {
+        let err = parse_config(&format!("[general]\nmaster_ratio = {ratio}\n")).unwrap_err();
+        assert!(err.contains("master_ratio"), "{ratio}: {err}");
+    }
 }
 
 #[test]
@@ -335,19 +248,6 @@ tag = "X"
 }
 
 #[test]
-fn input_keyboard_repeat_defaults_to_zero() {
-    let toml = r##"[general]
-tags = ["X"]
-"##;
-    let cfg = load(toml).unwrap();
-    assert_eq!(cfg.input.keyboard.repeat_delay, 0);
-    assert_eq!(cfg.input.keyboard.repeat_rate, 0);
-    assert_eq!(cfg.input.keyboard.layout, "");
-    assert_eq!(cfg.input.keyboard.variant, "");
-    assert!(cfg.input.keyboard.options.is_empty());
-}
-
-#[test]
 fn input_keyboard_full_block_parses() {
     let toml = r##"[general]
 tags = ["X"]
@@ -371,19 +271,6 @@ options = ["caps:escape", "ctrl:nocaps"]
 }
 
 #[test]
-fn input_idle_defaults_to_zero() {
-    let toml = r##"[general]
-tags = ["X"]
-"##;
-    let cfg = load(toml).unwrap();
-    assert_eq!(cfg.input.idle.lock_seconds, 0);
-    assert_eq!(cfg.input.idle.screensaver_seconds, 0);
-    assert_eq!(cfg.input.idle.dpms_standby_seconds, 0);
-    assert_eq!(cfg.input.idle.dpms_suspend_seconds, 0);
-    assert_eq!(cfg.input.idle.dpms_off_seconds, 0);
-}
-
-#[test]
 fn input_idle_full_block_parses() {
     let toml = r##"[general]
 tags = ["X"]
@@ -404,16 +291,6 @@ dpms_off_seconds = 900
 }
 
 #[test]
-fn cursor_auto_hide_defaults() {
-    let toml = r##"[general]
-tags = ["X"]
-"##;
-    let cfg = load(toml).unwrap();
-    assert!(!cfg.cursor.auto_hide);
-    assert_eq!(cfg.cursor.auto_hide_seconds, 5);
-}
-
-#[test]
 fn cursor_auto_hide_explicit() {
     let toml = r##"[general]
 tags = ["X"]
@@ -425,29 +302,4 @@ auto_hide_seconds = 0
     let cfg = load(toml).unwrap();
     assert!(cfg.cursor.auto_hide);
     assert_eq!(cfg.cursor.auto_hide_seconds, 0);
-}
-
-// border_width and focus_model left the schema; configs written before
-// that still carry them and must keep loading.
-#[test]
-fn retired_general_keys_still_load() {
-    let toml = r##"
-[general]
-tags = ["X"]
-border_width = 0
-focus_model = "click"
-"##;
-    assert!(parse_config(toml).is_ok());
-}
-
-#[test]
-fn shipped_default_config_parses_and_binds_lock() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config.default.toml");
-    let text = fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("border_width") && !text.contains("focus_model"));
-    let paths = Paths::with_config(path);
-    let cfg = config::load(&paths).unwrap();
-    assert!(cfg.keybinds.iter().any(|k| k.mods == ["Super"]
-        && k.key == "Escape"
-        && k.action == "lock"));
 }

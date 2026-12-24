@@ -1,18 +1,8 @@
-// Tests for the pure-logic surfaces of gordian_knot.
-//
-// What's testable without a PAM stack, a compositor or a real VT:
-//   - config [gordian_knot] section parses with defaults
-//   - config overrides are applied
-//   - sysinfo::format_uptime produces the expected "0D 3H 46M 12S" form
-//   - screenshot: torrentius hex parsers already covered in tests/torrentius.rs
-//
-//   - the Secret buffer, the key-action table, the PAM child's wire
-//     format, the UI child's state datagram and its word back, and the
-//     buffer the session lock's renderer shares with its holder
-//
-// Everything that grabs input, takes a VT, runs PAM, runs setuid or
-// sandboxes itself is tested only inside the QEMU guest
-// (tests/qemu/guest.py test), never on the host.
+// GORDIAN KNOT's parts that need no PAM, compositor or VT: The password's
+// buffer, what each key does, the PAM child's wire format, the renderer's
+// datagrams and the buffer it shares with its holder, what [gordian_knot]
+// says and what the panel says of the machine. What grabs input, takes a VT
+// or runs PAM or setuid is tests/qemu/gk_suite.py's.
 
 use std::fs;
 use std::path::Path;
@@ -209,6 +199,10 @@ tags = ["1"]
     // after load; the shared accent default is the amber.
     assert_eq!(cfg.gordian_knot.accent, "");
     assert_eq!(cfg.appearance.accent, "#e5a93d");
+    // The bar's focused tag inherits the accent the same way, and the
+    // themes are nobody's until they are named.
+    assert_eq!(cfg.bar.tag_focused_bg, "");
+    assert_eq!((cfg.appearance.gtk_theme.as_str(), cfg.appearance.icon_theme.as_str()), ("", ""));
     assert_eq!(cfg.gordian_knot.font, "monospace 12");
     assert_eq!(cfg.gordian_knot.prompt, "PASSWORD");
     // --login's post-auth exec, unset: The greeter starts DEMIURGE's own
@@ -247,115 +241,33 @@ session_env = ["XDG_SESSION_TYPE=wayland", "ANOTHER=1"]
 }
 
 #[test]
-fn appearance_accent_is_the_shared_default() {
-    // [appearance].accent is the desktop's shared highlight. When no
-    // config sets it, it falls back to the DEMIURGE amber; the bar
-    // focused tag, lock / login accent, and MEDUSA selection all
-    // inherit it.
-    let cfg = parse_config(
-        r##"
-[general]
-tags = ["1"]
-"##,
-    );
-    assert_eq!(cfg.appearance.accent, "#e5a93d");
-    assert_eq!(cfg.appearance.gtk_theme, "");
-    assert_eq!(cfg.appearance.icon_theme, "");
-    // Bar focused-tag bg also defaults empty -> inherits the accent.
-    assert_eq!(cfg.bar.tag_focused_bg, "");
+fn gordian_knots_keys_are_the_configs_and_the_rest_the_defaults() {
+    let gk = parse_config("[gordian_knot]\nbg = \"#000000\"\nfg = \"#ffffff\"\naccent = \"#ff00ff\"\nfont = \"Iosevka 14\"\nprompt = \"KEY\"\n").gordian_knot;
+    assert_eq!([&gk.bg, &gk.fg, &gk.accent, &gk.font, &gk.prompt], ["#000000", "#ffffff", "#ff00ff", "Iosevka 14", "KEY"]);
+    let gk = parse_config("[gordian_knot]\nprompt = \"KEY\"\n").gordian_knot;
+    assert_eq!([&gk.bg, &gk.font, &gk.prompt], ["#121212", "monospace 12", "KEY"]);
 }
 
 #[test]
-fn gordian_knot_overrides_take_effect() {
-    let cfg = parse_config(
-        r##"
-[general]
-tags = ["1"]
-
-[gordian_knot]
-bg = "#000000"
-fg = "#ffffff"
-accent = "#ff00ff"
-font = "Iosevka 14"
-prompt = "KEY"
-"##,
-    );
-    assert_eq!(cfg.gordian_knot.bg, "#000000");
-    assert_eq!(cfg.gordian_knot.fg, "#ffffff");
-    assert_eq!(cfg.gordian_knot.accent, "#ff00ff");
-    assert_eq!(cfg.gordian_knot.font, "Iosevka 14");
-    assert_eq!(cfg.gordian_knot.prompt, "KEY");
+fn an_uptime_is_its_days_hours_minutes_and_seconds() {
+    for (seconds, wanted) in [
+        (0, "0D 0H 0M 0S"),
+        (47, "0D 0H 0M 47S"),
+        (59, "0D 0H 0M 59S"),
+        (60, "0D 0H 1M 0S"),
+        (61, "0D 0H 1M 1S"),
+        (125, "0D 0H 2M 5S"),
+        (3_600 * 3 + 60 * 46 + 12, "0D 3H 46M 12S"),
+        (86_400 * 2, "2D 0H 0M 0S"),
+        (86_400 * 5 + 3_600 * 12 + 60 * 34 + 56, "5D 12H 34M 56S"),
+    ] {
+        assert_eq!(sysinfo::format_uptime(seconds), wanted);
+    }
 }
 
 #[test]
-fn gordian_knot_partial_override_uses_defaults_for_rest() {
-    let cfg = parse_config(
-        r##"
-[general]
-tags = ["1"]
-
-[gordian_knot]
-prompt = "KEY"
-"##,
-    );
-    assert_eq!(cfg.gordian_knot.prompt, "KEY");
-    // Untouched keys fall back to defaults via #[serde(default = ...)].
-    assert_eq!(cfg.gordian_knot.bg, "#121212");
-    assert_eq!(cfg.gordian_knot.font, "monospace 12");
-}
-
-#[test]
-fn uptime_zero_formats_as_all_zeros() {
-    assert_eq!(sysinfo::format_uptime(0), "0D 0H 0M 0S");
-}
-
-#[test]
-fn uptime_under_a_minute_shows_seconds_only() {
-    assert_eq!(sysinfo::format_uptime(47), "0D 0H 0M 47S");
-}
-
-#[test]
-fn uptime_minutes_and_seconds() {
-    assert_eq!(sysinfo::format_uptime(125), "0D 0H 2M 5S");
-}
-
-#[test]
-fn uptime_hours_minutes_seconds() {
-    assert_eq!(sysinfo::format_uptime(3_600 * 3 + 60 * 46 + 12), "0D 3H 46M 12S");
-}
-
-#[test]
-fn uptime_days_handled() {
-    // 2 days, 0 hours, 0 minutes, 0 seconds.
-    assert_eq!(sysinfo::format_uptime(86_400 * 2), "2D 0H 0M 0S");
-}
-
-#[test]
-fn uptime_mixed_large() {
-    // 5 days, 12 hours, 34 minutes, 56 seconds.
-    let s = 86_400 * 5 + 3_600 * 12 + 60 * 34 + 56;
-    assert_eq!(sysinfo::format_uptime(s), "5D 12H 34M 56S");
-}
-
-#[test]
-fn uptime_boundary_at_seconds_wrap() {
-    // 59s -> 0 min; 60s -> 1 min; 61s -> 1 min 1 sec.
-    assert_eq!(sysinfo::format_uptime(59), "0D 0H 0M 59S");
-    assert_eq!(sysinfo::format_uptime(60), "0D 0H 1M 0S");
-    assert_eq!(sysinfo::format_uptime(61), "0D 0H 1M 1S");
-}
-
-// Note: hostname() and kernel_release() call into libc/uname and can't
-// have stable assertions. They're exercised at build time (the
-// format_uptime tests catch the same code path via the common module).
-#[test]
-fn hostname_returns_non_empty() {
-    let h = sysinfo::hostname();
-    assert!(!h.is_empty(), "hostname should not be empty on any sane system");
-}
-
-#[test]
-fn kernel_release_returns_non_empty() {
-    let k = sysinfo::kernel_release();
-    assert!(!k.is_empty(), "uname release should not be empty");
+fn the_machines_name_and_kernel_are_the_kernels_own_word() {
+    let kernel = |name: &str| fs::read_to_string(Path::new("/proc/sys/kernel").join(name)).unwrap().trim_end().to_string();
+    assert_eq!(sysinfo::hostname(), kernel("hostname"));
+    assert_eq!(sysinfo::kernel_release(), kernel("osrelease"));
 }

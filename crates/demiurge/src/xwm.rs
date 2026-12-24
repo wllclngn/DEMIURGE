@@ -20,6 +20,7 @@ use std::os::unix::io::OwnedFd;
 
 use smithay::input::SeatHandler;
 use smithay::input::dnd::{DndFocus, DndGrabHandler};
+use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::x11rb::connection::Connection as _;
 use smithay::reexports::x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode};
@@ -175,9 +176,10 @@ impl X11Reader {
 }
 
 /// Spawn XWayland and wire it into `loop_handle`, returning its display
-/// number for the children's `$DISPLAY`. On XWaylandEvent::Ready,
-/// invokes `set_xwm(state, wm, display)` so the caller can attach the
-/// X11Wm to its state.
+/// number for the children's `$DISPLAY`, and its source, which owns the
+/// display's socket and lock file. On XWaylandEvent::Ready, invokes
+/// `set_xwm(state, wm, display)` so the caller can attach the X11Wm to its
+/// state.
 ///
 /// Returns Ok(None) when XWayland is disabled or the binary is
 /// missing -- the compositor must still come up. `DEMIURGE_NO_XWAYLAND=1`
@@ -187,7 +189,7 @@ pub fn spawn_xwayland<S>(
     dh: &DisplayHandle,
     loop_handle: calloop::LoopHandle<'static, S>,
     set_xwm: impl Fn(&mut S, X11Wm, u32) + 'static,
-) -> Result<Option<u32>, String>
+) -> Result<Option<(u32, RegistrationToken)>, String>
 where
     S: XwmHandler + XWaylandShellHandler + SeatHandler + DndGrabHandler + 'static,
     S::PointerFocus: DndFocus<S>,
@@ -225,7 +227,7 @@ where
 
     let inserter = loop_handle.clone();
     let dh = dh.clone();
-    loop_handle
+    let source = loop_handle
         .insert_source(xwayland, move |event, _, state| match event {
             XWaylandEvent::Ready {
                 x11_socket,
@@ -251,7 +253,7 @@ where
         })
         .map_err(|e| format!("insert XWayland source: {}", e))?;
 
-    Ok(Some(display))
+    Ok(Some((display, source)))
 }
 
 // Dialogs, transients, popups and fixed-size windows float.

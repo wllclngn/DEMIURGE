@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abraxas"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "abraxas-core",
  "libc",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "abraxas-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "libc",
  "serde",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "cherrypie"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cherrypie-core",
  "serde",
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "cherrypie-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "libc",
  "regex",
@@ -579,7 +579,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "demiurge"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cairo-rs",
  "calloop 0.14.4",
@@ -602,13 +602,15 @@ dependencies = [
  "wayland-protocols-wlr",
  "wayland-server",
  "xcursor",
+ "zbus",
 ]
 
 [[package]]
 name = "demiurge-client"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cairo-rs",
+ "demiurge-core",
  "libc",
  "memmap2",
  "smithay-client-toolkit",
@@ -619,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "demiurge-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cairo-rs",
  "libc",
@@ -631,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "demiurge-screen"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "demiurge-core",
  "drm-ffi",
@@ -641,8 +643,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "demiurge-settings"
+version = "0.11.0"
+dependencies = [
+ "cairo-rs",
+ "demiurge-client",
+ "demiurge-core",
+ "settings-core",
+]
+
+[[package]]
 name = "demiurge-window"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "smithay",
 ]
@@ -1121,20 +1133,17 @@ dependencies = [
 
 [[package]]
 name = "gnosis"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cairo-rs",
  "demiurge-client",
  "demiurge-core",
  "gnosis-core",
- "smithay-client-toolkit",
- "wayland-client",
- "wayland-protocols",
 ]
 
 [[package]]
 name = "gnosis-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cairo-rs",
  "demiurge-core",
@@ -1160,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "gordian_knot"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "demiurge-client",
  "gordian_knot-core",
@@ -1171,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "gordian_knot-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cairo-rs",
  "demiurge-client",
@@ -1499,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "medusa"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cairo-rs",
  "demiurge-client",
@@ -1512,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "medusa-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cairo-rs",
  "demiurge-core",
@@ -2366,6 +2375,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8bbf91e5a4d6315eee45e704372590b30e260ee83af6639d64557f51b067776"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "settings-core"
+version = "0.11.0"
+dependencies = [
+ "abraxas-core",
+ "cairo-rs",
+ "cherrypie-core",
+ "demiurge-core",
+ "libc",
+ "pango",
+ "pangocairo",
+ "serde",
+ "tempfile",
+ "toml 0.8.23",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]

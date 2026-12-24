@@ -155,7 +155,6 @@ pub fn parse_told(b: &[u8]) -> Option<Told> {
 
 const PANEL_W: i32 = 520;
 const GAP: i32 = 24;
-const STATUS_MAX_CHARS: usize = 56;
 
 struct Region {
     x: i32,
@@ -373,7 +372,6 @@ impl Panels {
     fn draw_usr(&mut self) -> Result<(), String> {
         let dots: String = std::iter::repeat_n('\u{25cf}', self.dots).collect();
         let status = if self.busy { "Verifying...".to_string() } else { self.status.clone() };
-        let status: String = status.chars().take(STATUS_MAX_CHARS).collect();
         let user = self.user.clone();
         let prompt = self.prompt.clone();
         let rows = [
@@ -465,8 +463,10 @@ impl UiChild {
         Ok(UiChild { exe, ident: ident.clone(), target, sandbox, pid, sock, spawned_at: Instant::now(), gone: false })
     }
 
+    /// The socket to poll, and none once the renderer is gone: Its hung-up
+    /// end would end every wait at once until another is started.
     pub fn sock(&self) -> RawFd {
-        self.sock.as_raw_fd()
+        if self.gone { -1 } else { self.sock.as_raw_fd() }
     }
 
     pub fn wait_painted(&mut self, timeout: Duration) -> bool {
@@ -591,7 +591,6 @@ fn start(exe: &std::ffi::CStr, ident: &Ident, target: Target, sandbox: bool) -> 
                 libc::write(fd, b"0".as_ptr() as *const libc::c_void, 1);
                 libc::close(fd);
             }
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             // Lift both fds clear of 3 and 4 first, so neither move clobbers
             // the other; dup2 then leaves the targets without CLOEXEC.
             let sock = libc::fcntl(theirs.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 20);
@@ -601,9 +600,12 @@ fn start(exe: &std::ffi::CStr, ident: &Ident, target: Target, sandbox: bool) -> 
                 libc::_exit(126);
             }
             libc::syscall(libc::SYS_close_range, 5u32, u32::MAX, 0u32);
+            // It goes with its holder, which is asked once it is the user's:
+            // The kernel forgets it as the ids change.
             if libc::setresgid(ident.gid, ident.gid, ident.gid) != 0
                 || libc::setresuid(ident.uid, ident.uid, ident.uid) != 0
                 || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
             {
                 libc::_exit(126);
             }

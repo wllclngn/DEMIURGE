@@ -61,7 +61,7 @@ fn print_help() {
     println!("    cherrypie [OPTIONS]");
     println!();
     println!("OPTIONS:");
-    println!("    -c, --config <PATH>    Config file (default: ~/.config/cherrypie/config.toml;");
+    println!("    -c, --config <PATH>    Config file (default: ~/.config/demiurge/cherrypie.toml;");
     println!("                           created with a learned rule for each new window class)");
     println!("    --learn-after <SECS>   Write a learned rule only once a window of the class");
     println!("                           has stayed open this long (default: {})",

@@ -72,8 +72,8 @@ fn read_brightnessctl() -> Option<String> {
 }
 
 // Returns (state, optional track). state is "Playing", "Paused", "Stopped".
-// track is "Title — Artist" when metadata is available. None means no
-// player is running or playerctl isn't installed.
+// track is "Title — Artist", or the one of the two the player names. None
+// means no player is running or playerctl isn't installed.
 fn read_media_state() -> Option<(String, Option<String>)> {
     let status = std::process::Command::new("playerctl")
         .arg("status")
@@ -88,15 +88,10 @@ fn read_media_state() -> Option<(String, Option<String>)> {
     }
 
     let meta = std::process::Command::new("playerctl")
-        .args(["metadata", "--format", "{{title}} — {{artist}}"])
+        .args(["metadata", "--format", "{{title}}\n{{artist}}"])
         .output()
         .ok()?;
-    let track = String::from_utf8_lossy(&meta.stdout).trim().to_string();
-    let track = if track.is_empty() || track == " — " {
-        None
-    } else {
-        Some(track)
-    };
-
-    Some((state, track))
+    let named = String::from_utf8_lossy(&meta.stdout);
+    let track: Vec<&str> = named.lines().map(str::trim).filter(|part| !part.is_empty()).collect();
+    Some((state, (!track.is_empty()).then(|| track.join(" — "))))
 }

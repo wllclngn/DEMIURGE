@@ -1,10 +1,7 @@
-// Dynamic Super Resolution for the Wayland implementation.
-//
-// Mirrors what the X11 implementation gets from RandR's CRTC scaler,
-// but at the compositor layer where we own the entire pipeline. Each
-// monitor takes the multiplier and the filter of the `[[display]]` entry
-// that matches it, and has a pass of its own. When a monitor's multiplier
-// is above 1.0, each of its frames:
+// Dynamic Super Resolution, in the compositor, which owns the whole of the
+// way to the screen. Each monitor takes the multiplier and the filter of the
+// `[[display]]` entry that matches it, and has a pass of its own. When a
+// monitor's multiplier is above 1.0, each of its frames:
 //
 //   1. The windows are drawn at multiplier times their size into an
 //      offscreen GLES texture of native size * multiplier, reallocated
@@ -14,8 +11,7 @@
 //      into a second texture at the native width, then onto the output at
 //      the native height. An entry with `filter = "nearest"` has each of
 //      the panel's pixels take one rendered pixel instead (nearest.frag).
-//      A GPU that refuses the shader gets GL_LINEAR's bilinear downscale,
-//      the one the X11 path defaults to.
+//      A GPU that refuses the shader gets GL_LINEAR's bilinear downscale.
 //
 // The bar is not part of the pass; it stays crisp at native size. What the
 // pass drew is counted as shown on its output, as what is drawn straight
@@ -116,13 +112,13 @@ pub struct Dsr {
     nearest: Option<Option<GlesTexProgram>>,
     /// The size the GPU refused an offscreen target at, not asked for again.
     refused: Option<(i32, i32)>,
-    /// What the last frame's pass drew of the scene, and how much of the
-    /// output each took, in its own pixels.
+    /// What the frame's pass drew of the scene, and how much of the output
+    /// each took, in its own pixels.
     shown: Vec<(Id, usize)>,
 }
 
-/// The high-resolution render size from the native scanout size.
-/// Round-half-to-even for stable resize behavior.
+/// The high-resolution render size from the native scanout size, to the
+/// nearest pixel.
 pub fn render_size(native: Size<i32, Physical>, multiplier: f64) -> (i32, i32) {
     let w = (native.w as f64 * multiplier).round() as i32;
     let h = (native.h as f64 * multiplier).round() as i32;
@@ -154,6 +150,12 @@ impl Dsr {
         self.last_render_size = None;
         self.narrowed = None;
         self.narrowed_size = None;
+        self.shown.clear();
+    }
+
+    /// A frame begins, and the pass has drawn nothing of it yet: It draws
+    /// nothing of one that shows no window, under the lock or blanked.
+    pub fn begin(&mut self) {
         self.shown.clear();
     }
 

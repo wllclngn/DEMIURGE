@@ -263,6 +263,9 @@ fn graphics_loop(tty: RawFd, ui: &mut UiChild, ident: &Ident, secret: &mut Secre
             libc::pollfd { fd: ui.sock(), events: libc::POLLIN, revents: 0 },
         ];
         unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) };
+        // A renderer started again says that it has painted: Unread, that
+        // would end every wait from here on at once.
+        ui.told();
         if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
             secret.clear();
             return 1;
@@ -374,6 +377,27 @@ fn set_prompt_termios(tty_fd: RawFd) {
     }
 }
 
+// What the tty holds behind an ESC just read is the rest of an escape
+// sequence (an arrow, a function key), which the console writes whole, or the
+// key Alt was held with: None of it is text.
+fn skip_sequence(tty: RawFd) {
+    let next = || {
+        let mut pfd = libc::pollfd { fd: tty, events: libc::POLLIN, revents: 0 };
+        let mut b = 0u8;
+        let read = unsafe { libc::poll(&mut pfd, 1, 0) > 0 && libc::read(tty, &mut b as *mut u8 as *mut libc::c_void, 1) == 1 };
+        read.then_some(b)
+    };
+    // "[A", "[3~" or the console's own "[[A": A letter or a tilde ends it.
+    if next() == Some(b'[') {
+        while next().is_some_and(|b| !b.is_ascii_alphabetic() && b != b'~') {}
+    }
+}
+
+// Whether `b` begins a character, of as many bytes as it has in UTF-8.
+fn begins(b: u8) -> bool {
+    b & 0xC0 != 0x80
+}
+
 // Read a line into `secret`, echoing a dot per character. UTF-8 bytes go in
 // whole; BS/DEL drops a character, Ctrl+U clears. False on EOF / error.
 fn read_secret_line(tty: RawFd, secret: &mut Secret) -> bool {
@@ -398,9 +422,9 @@ fn read_secret_line(tty: RawFd, secret: &mut Secret) -> bool {
                 }
                 secret.clear();
             }
-            c if c >= 0x20 && c != 0x7f => {
-                let starts_char = c & 0xC0 != 0x80;
-                if secret.push(&[c]) && starts_char {
+            0x1b => skip_sequence(tty),
+            c if c >= 0x20 => {
+                if secret.push(&[c]) && begins(c) {
                     tty_write(tty, "\u{25cf}".as_bytes());
                 }
             }
@@ -466,7 +490,7 @@ pub(crate) fn set_prompt_termios_pub(tty_fd: RawFd) {
 }
 
 fn read_line(tty_fd: RawFd, masked: bool) -> Option<String> {
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     let mut one = [0u8; 1];
     let mut out = io::stdout();
     loop {
@@ -478,27 +502,29 @@ fn read_line(tty_fd: RawFd, masked: bool) -> Option<String> {
             b'\r' | b'\n' => {
                 let _ = out.write_all(b"\r\n");
                 let _ = out.flush();
-                return Some(buf);
+                return Some(String::from_utf8_lossy(&buf).into_owned());
             }
             0x7f | 0x08 => {
-                if buf.pop().is_some() {
+                if let Some(last) = buf.iter().rposition(|&b| begins(b)) {
+                    buf.truncate(last);
                     let _ = out.write_all(b"\x08 \x08");
                     let _ = out.flush();
                 }
             }
             0x15 => {
-                for _ in 0..buf.chars().count() {
+                for _ in buf.iter().filter(|&&b| begins(b)) {
                     let _ = out.write_all(b"\x08 \x08");
                 }
                 buf.clear();
                 let _ = out.flush();
             }
-            ch if (0x20..0x7f).contains(&ch) => {
-                buf.push(ch as char);
-                if masked {
+            0x1b => skip_sequence(tty_fd),
+            b if b >= 0x20 => {
+                buf.push(b);
+                if !masked {
+                    let _ = out.write_all(&[b]);
+                } else if begins(b) {
                     let _ = out.write_all("\u{25cf}".as_bytes());
-                } else {
-                    let _ = out.write_all(&[ch]);
                 }
                 let _ = out.flush();
             }

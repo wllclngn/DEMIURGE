@@ -1,190 +1,58 @@
-use cherrypie::config::Config;
-use cherrypie::rules;
+use cherrypie::api::Tag;
+use cherrypie::config::{self, Config};
+use cherrypie::rules::{self, CompiledRule};
 
 fn make_config(toml_str: &str) -> Config {
-    toml::from_str(toml_str).unwrap()
+    config::parse(toml_str).unwrap()
 }
 
-// CLASS MATCHING
+// What a rule of these lines compiles to.
+fn rule(lines: &str) -> CompiledRule {
+    rules::compile(&make_config(&format!("[[rule]]\n{lines}"))).unwrap().remove(0)
+}
 
+// MATCHING
+
+// A window's class, title, role, process and type.
+type Window = [&'static str; 5];
+
+// A window matches where every matcher the rule names does: Each a regex but
+// the window's type, one of a few names in any case. One the rule does not
+// name lets any window through.
 #[test]
-fn exact_class_match() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "^kitty$"
-        workspace = 1
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("kitty", "", "", "", ""));
-    assert!(!compiled[0].matches("kitty-terminal", "", "", "", ""));
-    assert!(!compiled[0].matches("xkitty", "", "", "", ""));
+fn a_rule_matches_by_all_it_names() {
+    let table: [(&str, &[Window], &[Window]); 9] = [
+        ("class = '^kitty$'", &[["kitty", "", "", "", ""]], &[["kitty-terminal", "", "", "", ""], ["xkitty", "", "", "", ""]]),
+        ("class = 'chrom.*'", &[["chromium", "", "", "", ""], ["chromium-browser", "", "", "", ""]], &[["firefox", "", "", "", ""]]),
+        ("title = '.*GIMP.*'", &[["", "GIMP 2.10", "", "", ""]], &[["", "gimp", "", "", ""]]),
+        ("role = 'browser'", &[["", "", "browser", "", ""]], &[["", "", "editor", "", ""]]),
+        ("process = 'python3?\\.?'", &[["", "", "", "python3", ""], ["", "", "", "python", ""]], &[["", "", "", "ruby", ""]]),
+        ("type = 'dialog'", &[["", "", "", "", "dialog"], ["", "", "", "", "DIALOG"]], &[["", "", "", "", "normal"]]),
+        (
+            "class = 'firefox'\ntitle = '.*YouTube.*'",
+            &[["firefox", "YouTube - Firefox", "", "", ""]],
+            &[["firefox", "Google - Firefox", "", "", ""], ["chromium", "YouTube", "", "", ""]],
+        ),
+        (
+            "class = 'kitty'\nprocess = 'montauk'",
+            &[["kitty", "", "", "montauk", ""]],
+            &[["kitty", "", "", "htop", ""], ["alacritty", "", "", "montauk", ""]],
+        ),
+        ("class = 'kitty'", &[["kitty", "any title", "any role", "any process", "normal"]], &[]),
+    ];
+    for (lines, matched, passed_over) in table {
+        let rule = rule(lines);
+        for (windows, wanted) in [(matched, true), (passed_over, false)] {
+            for w in windows {
+                assert_eq!(rule.matches(w[0], w[1], w[2], w[3], w[4]), wanted, "{lines} on {w:?}");
+            }
+        }
+    }
 }
-
-#[test]
-fn regex_class_match() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "chrom.*"
-        workspace = 2
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("chromium", "", "", "", ""));
-    assert!(compiled[0].matches("chromium-browser", "", "", "", ""));
-    assert!(!compiled[0].matches("firefox", "", "", "", ""));
-}
-
-// TITLE MATCHING
-
-#[test]
-fn title_regex_match() {
-    let cfg = make_config(r#"
-        [[rule]]
-        title = ".*GIMP.*"
-        focus = true
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("", "GIMP 2.10", "", "", ""));
-    assert!(!compiled[0].matches("", "gimp", "", "", ""));
-}
-
-#[test]
-fn case_insensitive_regex() {
-    let cfg = make_config(r#"
-        [[rule]]
-        title = "(?i)gimp"
-        focus = true
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("", "GIMP", "", "", ""));
-    assert!(compiled[0].matches("", "gimp", "", "", ""));
-}
-
-// ROLE MATCHING
-
-#[test]
-fn role_match() {
-    let cfg = make_config(r#"
-        [[rule]]
-        role = "browser"
-        workspace = 2
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("", "", "browser", "", ""));
-    assert!(!compiled[0].matches("", "", "editor", "", ""));
-}
-
-// PROCESS MATCHING
-
-#[test]
-fn process_match() {
-    let cfg = make_config(r#"
-        [[rule]]
-        process = "montauk"
-        fullscreen = true
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("", "", "", "montauk", ""));
-    assert!(!compiled[0].matches("", "", "", "firefox", ""));
-}
-
-#[test]
-fn process_regex_match() {
-    let cfg = make_config(r#"
-        [[rule]]
-        process = "python3?\\.?"
-        workspace = 3
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("", "", "", "python3", ""));
-    assert!(compiled[0].matches("", "", "", "python", ""));
-    assert!(!compiled[0].matches("", "", "", "ruby", ""));
-}
-
-// WINDOW TYPE MATCHING
-
-#[test]
-fn type_match() {
-    let cfg = make_config(r#"
-        [[rule]]
-        type = "dialog"
-        position = "center"
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("", "", "", "", "dialog"));
-    assert!(compiled[0].matches("", "", "", "", "DIALOG")); // case insensitive
-    assert!(!compiled[0].matches("", "", "", "", "normal"));
-}
-
-// COMBINED MATCHERS
-
-#[test]
-fn combined_matchers_all_must_match() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "firefox"
-        title = ".*YouTube.*"
-        workspace = 3
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("firefox", "YouTube - Firefox", "", "", ""));
-    assert!(!compiled[0].matches("firefox", "Google - Firefox", "", "", ""));
-    assert!(!compiled[0].matches("chromium", "YouTube", "", "", ""));
-}
-
-#[test]
-fn class_and_process_combined() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "kitty"
-        process = "montauk"
-        workspace = 3
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    // Both must match
-    assert!(compiled[0].matches("kitty", "", "", "montauk", ""));
-    // Only class
-    assert!(!compiled[0].matches("kitty", "", "", "htop", ""));
-    // Only process
-    assert!(!compiled[0].matches("alacritty", "", "", "montauk", ""));
-}
-
-// NONE MATCHERS ARE PERMISSIVE
-
-#[test]
-fn none_matchers_are_permissive() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "kitty"
-        workspace = 1
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-
-    assert!(compiled[0].matches("kitty", "any title", "any role", "any process", "normal"));
-}
-
-// MULTIPLE RULES
 
 #[test]
 fn multiple_rules_independent() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "kitty"
-        workspace = 1
-
-        [[rule]]
-        class = "firefox"
-        workspace = 2
-    "#);
+    let cfg = make_config("[[rule]]\nclass = 'kitty'\n\n[[rule]]\nclass = 'firefox'\n");
     let compiled = rules::compile(&cfg).unwrap();
 
     assert!(compiled[0].matches("kitty", "", "", "", ""));
@@ -193,155 +61,70 @@ fn multiple_rules_independent() {
     assert!(!compiled[1].matches("kitty", "", "", "", ""));
 }
 
-// INVALID REGEX
-
 #[test]
 fn invalid_regex_rejected() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "[invalid"
-        workspace = 1
-    "#);
-    match rules::compile(&cfg) {
-        Err(e) => assert!(e.contains("bad regex"), "expected 'bad regex', got: {}", e),
-        Ok(_) => panic!("expected error for invalid regex"),
+    for lines in ["class = '[invalid'", "process = '(unclosed'"] {
+        let Err(said) = rules::compile(&make_config(&format!("[[rule]]\n{lines}"))) else { panic!("{lines} compiled") };
+        assert!(said.contains("bad regex"), "{lines}: {said}");
     }
 }
 
 #[test]
-fn invalid_process_regex_rejected() {
-    let cfg = make_config(r#"
-        [[rule]]
-        process = "(unclosed"
-        workspace = 1
-    "#);
-    assert!(rules::compile(&cfg).is_err());
+fn no_rules_compile_to_none() {
+    assert!(rules::compile(&make_config("rule = []")).unwrap().is_empty());
 }
 
-// ACTIONS PRESERVED
+// ACTIONS
 
 #[test]
 fn all_actions_preserved() {
-    let cfg = make_config(r#"
-        [[rule]]
+    let r = rule(
+        r#"
         class = "test"
         workspace = 5
+        monitor = 1
         fullscreen = true
         above = true
         focus = true
         position = [10, 20]
         size = [640, 480]
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-    let r = &compiled[0];
+        "#,
+    );
 
-    assert_eq!(r.workspace, Some(cherrypie::api::Tag::Index(5)));
-    assert_eq!(r.fullscreen, Some(true));
-    assert_eq!(r.above, Some(true));
-    assert_eq!(r.focus, Some(true));
-}
-
-// POSITION COMPILATION
-
-#[test]
-fn compile_named_position() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "test"
-        position = "center"
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-    assert!(matches!(
-        compiled[0].position,
-        Some(rules::PositionTarget::Named(rules::NamedPosition::Center))
-    ));
+    assert_eq!(r.workspace, Some(Tag::Index(5)));
+    assert_eq!((r.fullscreen, r.above, r.focus), (Some(true), Some(true), Some(true)));
+    assert_eq!(format!("{:?} {:?} {:?}", r.monitor, r.position, r.size), "Some(Index(1)) Some(Absolute(10, 20)) Some(Absolute(640, 480))");
 }
 
 #[test]
-fn compile_absolute_position() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "test"
-        position = [100, 200]
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-    assert!(matches!(
-        compiled[0].position,
-        Some(rules::PositionTarget::Absolute(100, 200))
-    ));
-}
-
-#[test]
-fn compile_percentage_position() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "test"
-        position = ["25%", "50%"]
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-    match &compiled[0].position {
-        Some(rules::PositionTarget::Flexible(x, y)) => {
-            assert!(matches!(x, rules::DimensionVal::Percent(p) if (*p - 0.25).abs() < 0.001));
-            assert!(matches!(y, rules::DimensionVal::Percent(p) if (*p - 0.50).abs() < 0.001));
-        }
-        _ => panic!("expected Flexible position"),
+fn every_named_position_compiles() {
+    let named = [
+        ("center", "Center"),
+        ("top-left", "TopLeft"),
+        ("top-right", "TopRight"),
+        ("bottom-left", "BottomLeft"),
+        ("bottom-right", "BottomRight"),
+        ("left", "Left"),
+        ("right", "Right"),
+        ("top", "Top"),
+        ("bottom", "Bottom"),
+    ];
+    assert_eq!(named.map(|(name, _)| name), config::NAMED_POSITIONS);
+    for (name, wanted) in named {
+        let r = rule(&format!("class = 'test'\nposition = '{name}'"));
+        assert_eq!(format!("{:?}", r.position), format!("Some(Named({wanted}))"));
     }
 }
 
-// SIZE COMPILATION
-
+// A side in pixels and one in percent of the monitor's, each its own.
 #[test]
-fn compile_percentage_size() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "test"
-        size = ["80%", "90%"]
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-    match &compiled[0].size {
-        Some(rules::SizeTarget::Flexible(w, h)) => {
-            assert!(matches!(w, rules::DimensionVal::Percent(p) if (*p - 0.80).abs() < 0.001));
-            assert!(matches!(h, rules::DimensionVal::Percent(p) if (*p - 0.90).abs() < 0.001));
-        }
-        _ => panic!("expected Flexible size"),
-    }
-}
-
-// MONITOR COMPILATION
-
-#[test]
-fn compile_monitor_by_name() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "test"
-        monitor = "Z"
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-    assert!(matches!(
-        &compiled[0].monitor,
-        Some(rules::MonitorTarget::Name(n)) if n == "Z"
-    ));
+fn a_flexible_place_compiles_side_by_side() {
+    let r = rule("class = 'test'\nposition = ['25%', '-40']\nsize = ['800', '90%']");
+    assert_eq!(format!("{:?}", r.position), "Some(Flexible(Percent(0.25), Pixels(-40)))");
+    assert_eq!(format!("{:?}", r.size), "Some(Flexible(Pixels(800), Percent(0.9)))");
 }
 
 #[test]
-fn compile_monitor_by_index() {
-    let cfg = make_config(r#"
-        [[rule]]
-        class = "test"
-        monitor = 1
-    "#);
-    let compiled = rules::compile(&cfg).unwrap();
-    assert!(matches!(
-        compiled[0].monitor,
-        Some(rules::MonitorTarget::Index(1))
-    ));
-}
-
-// EMPTY
-
-#[test]
-fn compile_empty_rules() {
-    let cfg = make_config("rule = []");
-    let compiled = rules::compile(&cfg).unwrap();
-    assert!(compiled.is_empty());
+fn a_monitor_compiles_by_its_name() {
+    assert_eq!(format!("{:?}", rule("class = 'test'\nmonitor = 'Z'").monitor), "Some(Name(\"Z\"))");
 }

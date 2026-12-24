@@ -5,6 +5,21 @@ DEMIURGE's login screen is greetd running GORDIAN KNOT's greeter in cage:
   cp /usr/share/demiurge/greetd.toml /etc/greetd/config.toml
   systemctl enable greetd.service
 Or start the session from a VT login: demiurge
-The config is /etc/xdg/demiurge/config.toml until ~/.config/demiurge/config.toml exists.
+The config is /etc/xdg/demiurge/settings.toml until ~/.config/demiurge/settings.toml exists.
 EOF
+}
+
+# $2: The version upgraded from.
+post_upgrade() {
+  if [ "$(vercmp "$2" 0.11.0)" -lt 0 ]; then
+    cat <<'EOF'
+DEMIURGE's config files lie together in ~/.config/demiurge from 0.11.0:
+  settings.toml (was config.toml), cherrypie.toml and abraxas.toml
+Each program carries its own from the old path as it next starts: Log out and in.
+The system's config is /etc/xdg/demiurge/settings.toml.
+EOF
+    if [ -e /etc/xdg/demiurge/config.toml.pacsave ]; then
+      echo 'Yours was changed and is kept as /etc/xdg/demiurge/config.toml.pacsave: Bring its changes over.'
+    fi
+  fi
 }

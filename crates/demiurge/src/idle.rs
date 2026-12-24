@@ -4,9 +4,10 @@
 // the first DPMS timeout they are powered off (DRM's CRTCs are on or off,
 // with no standby or suspend between).
 // Any input brings them back. idle-inhibit holds all three off while the
-// window asking is shown, as a game or a video does, and nothing once the
-// session is locked. An idle session whose locker did not lock it is
-// locked again every few seconds until one does.
+// window asking is shown, as a game or a video does, and so does a program
+// holding idleness off through logind (`systemd-inhibit --what=idle`);
+// neither does once the session is locked. An idle session whose locker
+// did not lock it is locked again every few seconds until one does.
 
 use std::time::{Duration, Instant};
 
@@ -128,20 +129,22 @@ impl Wm {
         self.idle_wait()
     }
 
-    // A window holding off the lock: An inhibitor's surface alive, on a
-    // window shown. None is shown under the lock.
+    // The lock held off: By a window, an inhibitor's surface alive on one
+    // shown, or by a program through logind. By neither under the lock,
+    // where no window is shown.
     fn idle_inhibited(&mut self) -> bool {
         self.idle_inhibitors.retain(|surface| surface.is_alive());
         if self.locked() {
             return false;
         }
-        self.idle_inhibitors.iter().any(|surface| {
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
-            self.clients.iter().any(|c| c.toplevel.wl_surface().as_ref() == Some(&root) && self.is_visible(c))
-        })
+        self.idle_held
+            || self.idle_inhibitors.iter().any(|surface| {
+                let mut root = surface.clone();
+                while let Some(parent) = get_parent(&root) {
+                    root = parent;
+                }
+                self.clients.iter().any(|c| c.toplevel.wl_surface().as_ref() == Some(&root) && self.is_visible(c))
+            })
     }
 }
 

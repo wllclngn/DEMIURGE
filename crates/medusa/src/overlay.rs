@@ -239,7 +239,7 @@ fn show(conn: &Connection, shown: Shown, specs: impl FnOnce(&OutputState) -> Vec
 impl App {
     fn key(&mut self, key: demiurge_client::keyboard::Key) {
         let asked = match &mut self.shown {
-            Shown::Overlay(overlay) => overlay.key(key.sym, key.ctrl, key.shift),
+            Shown::Overlay(overlay) => overlay.key(key.sym, &key.utf8, key.ctrl, key.shift),
             // Any key dismisses a pin.
             Shown::Pin(_) => Key::Cancel,
         };

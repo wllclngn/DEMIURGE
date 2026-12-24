@@ -76,7 +76,7 @@ pub enum Annotation {
         color: (f64, f64, f64),
         size: f64,
     },
-    // A typed label. `size` is the font pixel size.
+    // A typed label. `size` is its font's, in points.
     Text {
         x: i32,
         y: i32,

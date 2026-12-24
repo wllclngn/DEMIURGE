@@ -183,8 +183,13 @@ fn a_row_draws_its_icon_its_mark_and_its_keys() {
     let with_icon = Menu::new(&style, (0, 0), (0, 1280), vec![Row::Item(Item { label: title.into(), icon: Some(icon), ..Default::default() })]).unwrap();
     assert!(with_icon.w > plain.w, "the icon took no room");
     let mut surface = with_icon.draw(&style).expect("the menu draws");
-    let magenta = (0..with_icon.height()).any(|y| (0..with_icon.w).any(|x| pixel(&mut surface, x, y) == (0xff, 0x00, 0xff, 0xff)));
-    assert!(magenta, "the icon's pixels are not in the menu");
+    let whole: Vec<(i32, i32)> =
+        (0..with_icon.height()).flat_map(|y| (0..with_icon.w).map(move |x| (x, y))).filter(|&(x, y)| pixel(&mut surface, x, y) == (0xff, 0x00, 0xff, 0xff)).collect();
+    let (first, last) = (whole.first().expect("the icon's pixels are not in the menu"), whole.last().unwrap());
+    // Its edges but for the last pixel of each are the icon's own.
+    let (w, h) = (last.0 - first.0 + 1, last.1 - first.1 + 1);
+    assert!((12..24).contains(&w) && w == h && whole.len() == (w * h) as usize, "the icon is {w} by {h}, {} of it whole", whole.len());
+    assert!((first.1 + last.1 + 1 - with_icon.height()).abs() <= 1 && first.0 >= 14, "the icon is at {first:?} of a menu {} high", with_icon.height());
 
     let marked = Menu::new(&style, (0, 0), (0, 1280), vec![Row::Item(Item { label: title.into(), marked: true, ..Default::default() })]).unwrap();
     assert!(marked.w > plain.w, "the mark took no room");

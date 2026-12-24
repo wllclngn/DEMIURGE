@@ -1,41 +1,78 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::keys::ACTIONS;
 
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub config_file: PathBuf,
     /// Read in order while `config_file` does not exist: The system's
-    /// config, `demiurge/config.toml` under each of `$XDG_CONFIG_DIRS`
+    /// config, `demiurge/settings.toml` under each of `$XDG_CONFIG_DIRS`
     /// (`/etc/xdg` when unset), where DEMIURGE's package puts its default.
     pub system_files: Vec<PathBuf>,
 }
 
+/// The config's name, the user's in `~/.config/demiurge` and the system's.
+const SETTINGS: &str = "settings.toml";
+/// The name v0.10.0 gave the user's.
+const OLD_SETTINGS: &str = "config.toml";
+
 impl Paths {
     pub fn init() -> Result<Self, String> {
         let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-        let config_dir = PathBuf::from(&home).join(".config").join("demiurge");
+        let dirs = std::env::var_os("XDG_CONFIG_DIRS").filter(|d| !d.is_empty()).unwrap_or_else(|| "/etc/xdg".into());
+        Ok(Self::in_home(Path::new(&home), &dirs))
+    }
+
+    /// The user's config under `home`, and the system's under each of
+    /// `dirs`, as `$XDG_CONFIG_DIRS` lists them.
+    pub fn in_home(home: &Path, dirs: &OsStr) -> Self {
+        let config_dir = home.join(".config").join("demiurge");
         // Made for the user's config to go in. A home that cannot be
         // written, as greetd's greeter user has, still reads the defaults.
         let _ = fs::create_dir_all(&config_dir);
 
-        let dirs = std::env::var_os("XDG_CONFIG_DIRS").filter(|d| !d.is_empty()).unwrap_or_else(|| "/etc/xdg".into());
-        Ok(Self {
-            config_file: config_dir.join("config.toml"),
-            system_files: std::env::split_paths(&dirs)
+        // Under v0.10.0's name the config is read where it still lies: A
+        // session an update came under is on that file until it ends, and
+        // so is whatever starts in it. The compositor renames it as it
+        // starts (`carry`).
+        let (settings, old) = (config_dir.join(SETTINGS), config_dir.join(OLD_SETTINGS));
+        Self {
+            config_file: if !settings.exists() && old.exists() { old } else { settings },
+            system_files: std::env::split_paths(dirs)
                 .filter(|d| d.is_absolute())
-                .map(|d| d.join("demiurge").join("config.toml"))
+                .map(|d| d.join("demiurge").join(SETTINGS))
                 .collect(),
-        })
+        }
     }
 
-    /// That config alone, as `-c` names it.
+    /// That config alone, as `-c` names it. A name with no folder is in the
+    /// one it was named in, which is watched for its save.
     pub fn with_config(path: PathBuf) -> Self {
-        Self { config_file: path, system_files: Vec::new() }
+        Self { config_file: std::path::absolute(&path).unwrap_or(path), system_files: Vec::new() }
+    }
+
+    /// v0.10.0's `config.toml` renamed to `settings.toml`, where `in_home`
+    /// found the user's config under that name: Whether it was. The
+    /// compositor asks as it starts and nothing else does: One of v0.10.0
+    /// still running takes the renamed file for a removed one and goes back
+    /// to the defaults, and none runs for this user once this one does.
+    /// Err: The rename's failure, these paths still on the file where it is.
+    pub fn carry(&mut self) -> Result<bool, String> {
+        if !self.config_file.ends_with(Path::new(".config").join("demiurge").join(OLD_SETTINGS)) {
+            return Ok(false);
+        }
+        let settings = self.config_file.with_file_name(SETTINGS);
+        fs::rename(&self.config_file, &settings)
+            .map_err(|e| format!("{} not carried to {}: {}", self.config_file.display(), settings.display(), e))?;
+        self.config_file = settings;
+        Ok(true)
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub general: General,
@@ -82,7 +119,7 @@ pub struct Config {
 //       Wayland through GSettings, each written again as a saved config
 //       is applied. (The cursor theme and the font live in [cursor] and
 //       [font] and go the same way.)
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Appearance {
     // The shared highlight colour, "#RRGGBB". Bar focused tag, lock /
     // login accent, MEDUSA selection border all default to this.
@@ -117,7 +154,7 @@ impl Default for Appearance {
 // renders the framebuffer at a higher resolution than the panel and
 // downscales for scanout, through a render-target multiplier in
 // demiurge with a downscale pass before scanout.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Display {
     pub r#match: String,
     #[serde(default)]
@@ -145,7 +182,7 @@ pub fn display_for<'a>(displays: &'a [Display], name: &str) -> Option<&'a Displa
     displays.iter().find(|d| name.contains(&d.r#match.to_lowercase()))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct General {
     #[serde(default = "default_tags")]
     pub tags: Vec<String>,
@@ -179,7 +216,7 @@ fn default_alt_tab_preview() -> bool {
     true
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Bar {
     #[serde(default = "default_bar_height")]
     pub height: u32,
@@ -237,7 +274,7 @@ impl Default for Bar {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Startup {
     #[serde(default)]
     pub commands: Vec<String>,
@@ -245,7 +282,7 @@ pub struct Startup {
     pub spawn: Vec<TaggedSpawn>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaggedSpawn {
     pub cmd: String,
     // Where the first window of the entry's class lands, once a session;
@@ -275,7 +312,7 @@ impl TaggedSpawn {
 // Consumed by the GORDIAN KNOT binary. DEMIURGE itself doesn't read these,
 // so per-binary dead-code analysis would otherwise flag every field.
 #[allow(dead_code)]
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct GordianKnot {
     #[serde(default = "default_gk_bg")]
     pub bg: String,
@@ -310,7 +347,7 @@ impl Default for GordianKnot {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Cursor {
     #[serde(default = "default_cursor_theme")]
     pub theme: String,
@@ -342,7 +379,7 @@ impl Default for Cursor {
 // Input settings DEMIURGE owns directly. demiurge gives them to its
 // seat's keyboard and to its own idle clock, at the start and as a saved
 // config is applied.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Input {
     #[serde(default)]
     pub keyboard: InputKeyboard,
@@ -352,7 +389,7 @@ pub struct Input {
     pub idle: Idle,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct InputKeyboard {
     // Milliseconds to wait before auto-repeat starts. 0 leaves the
     // default, 200 ms.
@@ -393,7 +430,7 @@ impl Default for InputKeyboard {
 // libinput reports it, and again as a saved config is applied, where the
 // device has the setting: A mouse has no tap, and a tablet no
 // acceleration. A key left out leaves the device's own default.
-#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputPointer {
     // A tap on a touchpad is a click.
     #[serde(default)]
@@ -428,7 +465,7 @@ pub struct InputPointer {
 // We don't enforce ordering -- any values are accepted, and a
 // user can set lock < dpms or vice versa depending on their preference
 // (lock-before-blank vs. blank-before-lock).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Idle {
     #[serde(default)]
     pub lock_seconds: u32,
@@ -454,7 +491,7 @@ impl Default for Idle {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Font {
     #[serde(default = "default_font_family")]
     pub default: String,
@@ -468,7 +505,7 @@ impl Default for Font {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Keybind {
     #[serde(default)]
     pub mods: Vec<String>,
@@ -484,7 +521,7 @@ pub const GNOSIS_COLUMNS: [&str; 3] = ["date", "type", "size"];
 
 // [gnosis]: The file manager as it opens, what it opens a file with, and
 // the shape of its window.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Gnosis {
     // Dotfiles listed from the start; Ctrl+H shows and hides them.
     #[serde(default)]
@@ -510,7 +547,7 @@ impl Default for Gnosis {
 
 // [session]: The programs the session itself runs, each a command line as
 // a keybind's `spawn` takes one. demiurge reads them.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     // The locker: What the lock action, the idle lock and the system menu
     // start, on the one connection offered the session lock.
@@ -523,13 +560,6 @@ pub struct Session {
     pub restart: String,
     #[serde(default = "default_shut_down")]
     pub shut_down: String,
-    // The terminal and the editor the `settings` action opens the config
-    // in. Empty: $TERMINAL, else kitty; and $VISUAL or $EDITOR, else the
-    // first of nvim, vim, nano and vi found.
-    #[serde(default)]
-    pub terminal: String,
-    #[serde(default)]
-    pub editor: String,
     // The directory the `screenshot` action writes into, made if it is not
     // there; a leading `~/` is the user's home.
     #[serde(default = "default_screenshots")]
@@ -558,8 +588,6 @@ impl Default for Session {
             sleep: default_sleep(),
             restart: default_restart(),
             shut_down: default_shut_down(),
-            terminal: String::new(),
-            editor: String::new(),
             screenshots: default_screenshots(),
         }
     }
@@ -569,7 +597,7 @@ impl Default for Session {
 // and what it does, any action a key can be bound to, with its args.
 // `confirm` asks before it runs; `separator` is a line between groups and
 // has neither label nor action.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MenuRow {
     #[serde(default)]
     pub label: String,
@@ -727,26 +755,42 @@ fn default_gk_prompt() -> String {
     "PASSWORD".into()
 }
 
-pub fn load(paths: &Paths) -> Result<Config, String> {
-    let (file, content) = match fs::read_to_string(&paths.config_file) {
-        Ok(c) => (&paths.config_file, c),
+/// The text of the user's config, or of the first of the system's where the
+/// user has none, and the file it is; None where there is neither.
+pub fn read(paths: &Paths) -> Result<Option<(&Path, String)>, String> {
+    match fs::read_to_string(&paths.config_file) {
+        Ok(text) => Ok(Some((&paths.config_file, text))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match paths.system_files.iter().find_map(|f| fs::read_to_string(f).ok().map(|c| (f, c))) {
-                Some(found) => found,
-                None => return Ok(Config::default()),
-            }
+            Ok(paths.system_files.iter().find_map(|file| fs::read_to_string(file).ok().map(|text| (file.as_path(), text))))
         }
-        Err(e) => return Err(format!("{}: {}", paths.config_file.display(), e)),
+        Err(e) => Err(format!("{}: {}", paths.config_file.display(), e)),
+    }
+}
+
+pub fn load(paths: &Paths) -> Result<Config, String> {
+    let Some((file, text)) = read(paths)? else {
+        return Ok(Config::default());
     };
+    let config = toml::from_str(&text).map_err(|e| format!("{}: {}", file.display(), e))?;
+    check(&config)?;
+    Ok(config)
+}
 
-    let config: Config = toml::from_str(&content).map_err(|e| format!("{}: {}", file.display(), e))?;
+/// The config a file of this text is, or why `load` would refuse it.
+pub fn parse(text: &str) -> Result<Config, String> {
+    let config = toml::from_str(text).map_err(|e| e.to_string())?;
+    check(&config)?;
+    Ok(config)
+}
 
+// Every value within its bounds.
+fn check(config: &Config) -> Result<(), String> {
     if config.general.tags.is_empty() {
         return Err("general.tags must not be empty".into());
     }
 
     let r = config.general.master_ratio;
-    if r <= 0.0 || r >= 1.0 {
+    if !(r > 0.0 && r < 1.0) {
         return Err(format!("general.master_ratio must be between 0.0 and 1.0, got {}", r));
     }
 
@@ -828,20 +872,9 @@ pub fn load(paths: &Paths) -> Result<Config, String> {
         return Err(format!("input.pointer.accel_speed must be between -1.0 and 1.0, got {}", speed));
     }
 
-    Ok(config)
+    Ok(())
 }
 
 fn validate_action(action: &str, idx: usize) -> Result<(), String> {
-    match action {
-        "spawn" | "close_window" | "quit" | "mru_next" | "mru_prev"
-        | "mru_next_global" | "mru_prev_global" | "view_tag"
-        | "view_prev_tag" | "view_next_tag" | "move_to_tag" | "toggle_above"
-        | "toggle_fullscreen" | "zoom_in" | "zoom_out" | "minimize" | "toggle_layout"
-        | "run_prompt" | "screenshot"
-        | "lock" | "system_menu" | "about" | "settings" | "force_quit" | "sleep" | "restart" | "shut_down"
-        | "volume_up" | "volume_down" | "volume_mute" | "volume_mic_mute"
-        | "brightness_up" | "brightness_down" | "media_play_pause" | "media_next"
-        | "media_prev" => Ok(()),
-        _ => Err(format!("keybind[{}]: unknown action '{}'", idx, action)),
-    }
+    if ACTIONS.contains(&action) { Ok(()) } else { Err(format!("keybind[{}]: unknown action '{}'", idx, action)) }
 }

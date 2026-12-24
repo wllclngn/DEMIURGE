@@ -6,7 +6,8 @@
 //! brings.
 
 use crate::config::{self, Location, Paths};
-use crate::{sigmoid, solar, TEMP_UPDATE_SEC, now_epoch, landlock, seccomp};
+use crate::sigmoid::{self, solar_temperature};
+use crate::{solar, TEMP_UPDATE_SEC, now_epoch, landlock, seccomp};
 use crate::gamma;
 use crate::uring::{self, AbraxasRing, KernelTimespec};
 
@@ -48,7 +49,7 @@ struct DaemonState {
     manual_start_time: i64,
     manual_duration_min: i32,
     manual_issued_at: i64,
-    catch_up_check_after: i64, // solar curve can't cross target before this
+    manual_return: Option<sigmoid::Return>, // what ends the hold at the target
 
     // Last applied temperature
     last_temp: i32,
@@ -57,39 +58,34 @@ struct DaemonState {
 
 // --- Linux kernel fd helpers ---
 
-/// Set up inotify watching the config directory for file writes.
-fn setup_inotify(paths: &Paths) -> i32 {
-    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+/// Set up inotify watching the override's directory and the config's for a
+/// file written in place, or renamed into the directory as an editor saves.
+pub fn setup_inotify(paths: &Paths) -> i32 {
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
     if fd < 0 {
         return -1;
     }
 
-    let dir = match paths.override_file.parent() {
-        Some(d) => d,
-        None => {
+    for file in [&paths.override_file, &paths.config_file] {
+        let dir_cstr = match file.parent().map(|d| CString::new(d.to_string_lossy().as_bytes())) {
+            Some(Ok(c)) => c,
+            _ => {
+                unsafe { libc::close(fd) };
+                return -1;
+            }
+        };
+
+        let wd = unsafe {
+            libc::inotify_add_watch(
+                fd,
+                dir_cstr.as_ptr(),
+                libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO,
+            )
+        };
+        if wd < 0 {
             unsafe { libc::close(fd) };
             return -1;
         }
-    };
-
-    let dir_cstr = match CString::new(dir.to_string_lossy().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => {
-            unsafe { libc::close(fd) };
-            return -1;
-        }
-    };
-
-    let wd = unsafe {
-        libc::inotify_add_watch(
-            fd,
-            dir_cstr.as_ptr(),
-            libc::IN_CLOSE_WRITE,
-        )
-    };
-    if wd < 0 {
-        unsafe { libc::close(fd) };
-        return -1;
     }
 
     fd
@@ -114,7 +110,7 @@ fn setup_signalfd() -> i32 {
 /// Parse inotify event buffer, returning flag bits for changed files.
 fn parse_inotify_events(buf: &[u8], paths: &Paths) -> u32 {
     let override_name = paths.override_file.file_name().and_then(|n| n.to_str()).unwrap_or("override.json");
-    let config_name = paths.config_file.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
+    let config_name = paths.config_file.file_name().and_then(|n| n.to_str()).unwrap_or("abraxas.toml");
 
     const EVENT_HEADER_SIZE: usize = 16;
     let mut offset = 0;
@@ -165,30 +161,18 @@ fn local_time(epoch: i64) -> LocalTime {
     }
 }
 
-/// Calculate solar temperature given current state.
-fn solar_temperature(now: i64, lat: f64, lon: f64) -> i32 {
-    let st = solar::sunrise_sunset(now, lat, lon);
-
-    let (min_from_sunrise, min_to_sunset) = if let Some(ref times) = st {
-        (
-            (now - times.sunrise) as f64 / 60.0,
-            (times.sunset - now) as f64 / 60.0,
-        )
-    } else {
-        (0.0, 0.0)
-    };
-
-    sigmoid::calculate_solar_temp(min_from_sunrise, min_to_sunset)
-}
-
-/// Read inotify events from fd, returning flag bits.
-fn parse_inotify_fd(fd: i32, paths: &Paths) -> u32 {
+/// Read every event the inotify fd has, returning flag bits. A save by rename
+/// is two events and may complete the poll twice, with both there for the
+/// first read: The second finds none, and does not wait for one.
+pub fn parse_inotify_fd(fd: i32, paths: &Paths) -> u32 {
     let mut buf = [0u8; 4096];
-    let len = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    if len > 0 {
-        parse_inotify_events(&buf[..len as usize], paths)
-    } else {
-        0
+    let mut flags = 0;
+    loop {
+        let len = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if len <= 0 {
+            return flags;
+        }
+        flags |= parse_inotify_events(&buf[..len as usize], paths);
     }
 }
 
@@ -382,7 +366,7 @@ pub fn run(location: Location, paths: &Paths, init: gamma::Init) {
         manual_start_time: 0,
         manual_duration_min: 0,
         manual_issued_at: 0,
-        catch_up_check_after: 0,
+        manual_return: None,
         last_temp: 0,
         last_temp_valid: false,
     };
@@ -404,11 +388,13 @@ pub fn run(location: Location, paths: &Paths, init: gamma::Init) {
     eprintln!("[kernel] prctl: timerslack=1ns, no_new_privs, !dumpable");
 
     // Landlock filesystem sandbox
-    let config_dir = state.paths.override_file.parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if !config_dir.is_empty() {
-        if landlock::install_sandbox(&config_dir) {
+    let dir_of = |file: &std::path::Path| {
+        file.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+    };
+    let state_dir = dir_of(&state.paths.override_file);
+    let config_dir = dir_of(&state.paths.config_file);
+    if !state_dir.is_empty() && !config_dir.is_empty() {
+        if landlock::install_sandbox(&state_dir, &config_dir) {
             eprintln!("[kernel] landlock: filesystem sandbox active");
         } else {
             eprintln!("[kernel] landlock: unavailable (running unsandboxed)");
@@ -492,10 +478,7 @@ fn recover_override(state: &mut DaemonState) {
         temp
     };
 
-    let darkened = state.manual_start_temp >= state.manual_target_temp;
-    state.catch_up_check_after = sigmoid::next_solar_window_start(
-        now, state.location.lat, state.location.lon, darkened,
-    );
+    state.manual_return = Some(sigmoid::Return::new(ovr.target_temp, ovr.issued_at));
 
     let elapsed_min = (now - ovr.issued_at) as f64 / 60.0;
     if elapsed_min >= ovr.duration_minutes as f64 {
@@ -541,10 +524,7 @@ fn tick(state: &mut DaemonState, override_changed: bool, config_changed: bool) {
                         let _ = config::save_override(&state.paths, &updated);
                     }
 
-                    let darkened = state.manual_start_temp >= state.manual_target_temp;
-                    state.catch_up_check_after = sigmoid::next_solar_window_start(
-                        now, state.location.lat, state.location.lon, darkened,
-                    );
+                    state.manual_return = Some(sigmoid::Return::new(o.target_temp, o.issued_at));
 
                     if state.manual_duration_min > 0 {
                         eprintln!(
@@ -562,7 +542,7 @@ fn tick(state: &mut DaemonState, override_changed: bool, config_changed: bool) {
             } else if state.manual_mode {
                 state.manual_mode = false;
                 state.manual_issued_at = 0;
-                state.catch_up_check_after = 0;
+                state.manual_return = None;
                 config::clear_override(&state.paths);
                 eprintln!("[manual] Override cleared, resuming solar control");
             }
@@ -593,32 +573,20 @@ fn tick(state: &mut DaemonState, override_changed: bool, config_changed: bool) {
             now,
         );
 
-        // After the manual transition finishes, hold at target. The catch-up
-        // check only runs once we're inside the relevant solar window
-        // (dusk for darken, dawn for brighten); outside it the curve is
-        // constant and can't have crossed -- skip the compute.
+        // After the manual transition finishes, hold at target until the sun's
+        // schedule comes back to it.
         let elapsed_min = (now - state.manual_start_time) as f64 / 60.0;
+        let (lat, lon) = (state.location.lat, state.location.lon);
         if elapsed_min >= state.manual_duration_min as f64
-            && state.catch_up_check_after > 0
-            && now >= state.catch_up_check_after
+            && state.manual_return.as_mut().is_some_and(|back| back.by(now, lat, lon))
         {
-            let solar = solar_temperature(now, state.location.lat, state.location.lon);
-            let darkened = state.manual_start_temp >= state.manual_target_temp;
-            let caught_up = if darkened {
-                solar <= state.manual_target_temp
-            } else {
-                solar >= state.manual_target_temp
-            };
-            if caught_up {
-                state.manual_mode = false;
-                state.manual_issued_at = 0;
-                state.catch_up_check_after = 0;
-                config::clear_override(&state.paths);
-                eprintln!("[manual] Solar caught up at {}K, resuming solar control", solar);
-                solar
-            } else {
-                temp
-            }
+            let solar = solar_temperature(now, lat, lon);
+            state.manual_mode = false;
+            state.manual_issued_at = 0;
+            state.manual_return = None;
+            config::clear_override(&state.paths);
+            eprintln!("[manual] Solar caught up at {}K, resuming solar control", solar);
+            solar
         } else {
             temp
         }

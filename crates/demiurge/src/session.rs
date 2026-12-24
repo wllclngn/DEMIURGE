@@ -1,17 +1,19 @@
 // The session's own verbs under demiurge, each an action a key or a row
 // of the system menu runs: `about`, the version, the host and the kernel in
-// the bar; `settings`, the config in an editor in a terminal; `force_quit`,
-// SIGKILL to the focused window's process; and what [session] names to put
-// the machine to sleep, behind the lock, to restart it and to shut it down.
+// the bar; `settings`, DEMIURGE Settings on this session's config;
+// `force_quit`, SIGKILL to the focused window's process; and what [session]
+// names to put the machine to sleep, behind the lock, to restart it and to
+// shut it down.
+// A sleep begun by any other hand, a lid or `systemctl suspend`, is heard of
+// from logind (logind.rs) and waits for the lock as well.
 
-use std::path::Path;
 use std::time::Duration;
 
-use demiurge_core::config::{Paths, Session};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::Resource;
 
 use crate::client::ClientState;
+use crate::logind::Heard;
 use crate::wm::{Toplevel, Wm};
 
 // How long `about` stays in the bar.
@@ -19,40 +21,9 @@ const ABOUT_TTL: Duration = Duration::from_secs(6);
 // How long `sleep` waits for the lock to be on the screen: logind waits no
 // longer for a lock before it puts the machine to sleep.
 const SLEEP_WAIT: Duration = Duration::from_secs(5);
-// The editors `settings` looks for on the PATH when none is named.
-const EDITORS: [&str; 4] = ["nvim", "vim", "nano", "vi"];
-
-/// The command that opens `config` for editing: The editor [session] names,
-/// else `$VISUAL`'s or `$EDITOR`'s, else the first of a few found on the
-/// `$PATH`; in the terminal [session] names, else `$TERMINAL`'s, else kitty.
-/// `env` reads a variable.
-pub fn settings_command(session: &Session, env: &dyn Fn(&str) -> Option<String>, config: &Path) -> Result<String, String> {
-    let said = |value: String| Some(value.trim().to_string()).filter(|value| !value.is_empty());
-    let named = |name: &str| env(name).and_then(said);
-    let on_path = |program: &str| named("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()));
-    let editor = said(session.editor.clone())
-        .or_else(|| named("VISUAL"))
-        .or_else(|| named("EDITOR"))
-        .or_else(|| EDITORS.into_iter().find(|editor| on_path(editor)).map(str::to_string))
-        .ok_or("no editor found, name one as [session] editor")?;
-    let terminal = said(session.terminal.clone()).or_else(|| named("TERMINAL")).unwrap_or_else(|| "kitty".into());
-    Ok(format!("{} -e {} '{}'", terminal, editor, config.display().to_string().replace('\'', "'\\''")))
-}
-
-/// The user's config made from the system's when there is none yet, so the
-/// file `settings` opens holds what the session runs on: An empty one saved
-/// would leave it with no keys bound.
-pub fn seed_config(paths: &Paths) -> Result<(), String> {
-    if paths.config_file.exists() {
-        return Ok(());
-    }
-    let Some(system) = paths.system_files.iter().find(|file| file.is_file()) else {
-        return Ok(());
-    };
-    std::fs::copy(system, &paths.config_file)
-        .map(|_| ())
-        .map_err(|e| format!("{} to {}: {}", system.display(), paths.config_file.display(), e))
-}
+// The window `settings` opens: DEMIURGE Settings' binary, beside this one, and
+// the class of its window.
+const SETTINGS: &str = "demiurge-settings";
 
 // A window by its class, or by its title when it has none.
 pub(crate) fn name_of(toplevel: &Toplevel) -> String {
@@ -76,21 +47,18 @@ impl Wm {
         self.notify_for(text, ABOUT_TTL);
     }
 
+    // The window that is there already is brought forward. A config named by
+    // `-c`, which has no system's to stand in for it, is named to it too.
     pub(crate) fn open_settings(&mut self) {
-        let command = self.paths.clone().map_or_else(Paths::init, Ok).and_then(|paths| {
-            seed_config(&paths)?;
-            settings_command(&self.session, &|name| std::env::var(name).ok(), &paths.config_file)
-        });
-        // A config just made is in a directory that may not have been
-        // there to watch.
-        self.watch_config();
-        match command {
-            Ok(command) => self.spawn(&command),
-            Err(e) => {
-                tracing::warn!("settings: {}", e);
-                self.notify(format!("NOTIFICATION: Settings, {}.", e));
-            }
+        if let Some(id) = self.clients.iter().find(|c| c.toplevel.class() == SETTINGS).map(|c| c.id) {
+            self.bring_forward(id);
+            return;
         }
+        let named = self.paths.as_ref().filter(|paths| paths.system_files.is_empty());
+        let command = named.map_or_else(|| SETTINGS.to_string(), |paths| {
+            format!("{SETTINGS} -c '{}'", paths.config_file.display().to_string().replace('\'', "'\\''"))
+        });
+        self.spawn(&command);
     }
 
     // SIGKILL to the focused window's process, for one that stopped
@@ -149,6 +117,43 @@ impl Wm {
     pub(crate) fn sleep_if_pending(&mut self) {
         if std::mem::take(&mut self.sleep_pending) {
             self.spawn(&self.session.sleep);
+        }
+    }
+
+    /// What logind said. The machine put to sleep by any hand but `sleep`'s
+    /// own sleeps behind the lock too: The locker is started, and logind's
+    /// hold on the sleep is let go once the lock is on the screen, which
+    /// logind waits its InhibitDelayMaxSec for and no longer. A program
+    /// holding idleness off through logind holds the idle lock, the blank
+    /// and the power-off off, as a window's idle inhibitor does.
+    pub(crate) fn heard(&mut self, heard: Heard) {
+        match heard {
+            Heard::Hold(hold) => {
+                self.sleep_hold = Some(hold);
+                self.sleeping = false;
+            }
+            Heard::Sleeping if self.lock_active => self.sleep_hold = None,
+            Heard::Sleeping => {
+                tracing::info!("the machine is about to sleep; locking");
+                self.sleeping = true;
+                if !self.locked() {
+                    self.spawn_locker();
+                }
+            }
+            Heard::IdleHeld(held) => {
+                self.idle_held = held;
+                if !held {
+                    self.idle_recheck();
+                }
+            }
+        }
+    }
+
+    /// The lock is on the screen: The machine logind is putting to sleep
+    /// is held from it no longer.
+    pub(crate) fn let_sleep(&mut self) {
+        if std::mem::take(&mut self.sleeping) && self.sleep_hold.take().is_some() {
+            tracing::info!("the lock is on the screen; the machine may sleep");
         }
     }
 }

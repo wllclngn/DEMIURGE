@@ -21,8 +21,12 @@ pub enum Action {
     // back where it was.
     ZoomIn,
     ZoomOut,
-    // Hide the focused window on its tag; the tag menu brings it back.
+    // Hide the focused window on its tag; Alt+Tab or the tag menu brings it
+    // back.
     Minimize,
+    // Hide the focused window's title bar, the compositor's or the one the
+    // window draws where it was told to, and bring it back.
+    ToggleTitleBar,
     ToggleLayout,
     RunPrompt,
     Screenshot,
@@ -50,4 +54,21 @@ pub enum Action {
     MediaPlayPause,
     MediaNext,
     MediaPrev,
+}
+
+impl Action {
+    /// Whether the bind acts again while its key is held: The ones that step
+    /// the volume, the brightness or the tag in view. No other does, a
+    /// toggle least of all, which a held key would flip back.
+    pub fn repeats(&self) -> bool {
+        matches!(
+            self,
+            Action::VolumeUp
+                | Action::VolumeDown
+                | Action::BrightnessUp
+                | Action::BrightnessDown
+                | Action::ViewPrevTag
+                | Action::ViewNextTag
+        )
+    }
 }
